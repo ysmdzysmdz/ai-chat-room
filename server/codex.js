@@ -1,0 +1,144 @@
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { glob, open } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+export function codexModels() {
+  const home = process.env.CODEX_HOME || join(homedir(), '.codex');
+  try {
+    const cache = JSON.parse(readFileSync(join(home, 'models_cache.json'), 'utf8'));
+    return cache.models.filter(m => m.visibility === 'list' && typeof m.slug === 'string').map(m => ({ id: m.slug, efforts: (m.supported_reasoning_levels || []).map(r => r.effort) }));
+  } catch { return []; }
+}
+
+export async function liveCodexModels() {
+  const [command, ...args] = executable();
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, [...args, 'app-server'], { windowsHide: true, stdio: ['pipe','pipe','ignore'] });
+    const timer = setTimeout(() => finish(new Error('查询 CLI 超时')), 8000);
+    const models = [];
+    function finish(error) {
+      clearTimeout(timer);
+      child.kill();
+      if (error) reject(error); else resolve(models);
+    }
+    function send(method, params, id) {
+      child.stdin.write(JSON.stringify({ method, params, id }) + '\n');
+    }
+    child.once('error', finish);
+    child.once('close', () => finish(new Error('CLI 已关闭')));
+    child.stdin.on('error', finish);
+    createInterface({ input: child.stdout }).on('line', line => {
+      let msg;
+      try { msg = JSON.parse(line); } catch { return; }
+      if (!msg.id) return;
+      if (msg.error) return finish(new Error(msg.error.message));
+      if (msg.id === 1) {
+        send('initialized', {});
+        send('model/list', {}, 2);
+      } else if (Array.isArray(msg.result?.data)) {
+        for (const m of msg.result.data) if (!m.hidden) models.push({ id: m.model, efforts: (m.supportedReasoningEfforts || []).map(r => r.reasoningEffort) });
+        if (msg.result.nextCursor) send('model/list', { cursor: msg.result.nextCursor }, 2);
+        else finish();
+      }
+    });
+    send('initialize', { clientInfo: { name: 'ai_chat_room', version: '1' } }, 1);
+  });
+}
+
+function executable() {
+  if (process.env.CHAT_CODEX_BIN) return [process.env.CHAT_CODEX_BIN];
+  if (process.platform !== 'win32') return ['codex'];
+  for (const directory of (process.env.PATH || '').split(delimiter)) {
+    const native = join(directory, 'codex.exe');
+    if (existsSync(native)) return [native];
+    const npmEntry = join(directory, 'node_modules/@openai/codex/bin/codex.js');
+    if (existsSync(npmEntry)) return [process.execPath, npmEntry];
+  }
+  throw new Error('找不到 Codex CLI，请确认 codex 在 PATH 中。');
+}
+
+// exec's turn.completed usage can span several model requests. Use the final
+// token_count reported by this turn for the actual model context window.
+export async function sessionContext(sessionId, since, home = process.env.CODEX_HOME || join(homedir(), '.codex')) {
+  if (!/^[0-9a-f-]{36}$/i.test(sessionId)) return null;
+  try {
+    const cwd = join(home, 'sessions');
+    for await (const path of glob('**/rollout-*-' + sessionId + '.jsonl', {cwd})) {
+      const file = await open(join(cwd, path));
+      try {
+        const size = (await file.stat()).size;
+        const tail = Buffer.alloc(Math.min(size, 1024 * 1024));
+        await file.read(tail, 0, tail.length, size - tail.length);
+        for (const line of tail.toString().split('\n').reverse()) {
+          if (!line.includes('"token_count"')) continue;
+          let event;
+          try { event = JSON.parse(line); } catch { continue; }
+          if (event.payload?.type !== 'token_count' || Date.parse(event.timestamp) < since) continue;
+          const info = event.payload.info;
+          const used = info?.last_token_usage?.total_tokens;
+          const capacity = info?.model_context_window;
+          if (Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(capacity) && capacity > 0)
+            return {used, capacity};
+        }
+      } finally { await file.close(); }
+    }
+  } catch { /* Session telemetry may be disabled. */ }
+  return null;
+}
+
+export function runCodex(member, prompt, { correction = false } = {}) {
+  const [command, ...args] = executable();
+  args.push('exec', '--sandbox', 'workspace-write');
+  if (member.sessionId) args.push('resume');
+  if (member.effort) args.push('-c', 'model_reasoning_effort=' + JSON.stringify(member.effort));
+  if (member.model) args.push('--model', member.model);
+  args.push('--json', '--skip-git-repo-check');
+  if (!correction) args.push('--output-schema', fileURLToPath(new URL('./reply.schema.json', import.meta.url)));
+  if (member.sessionId) args.push(member.sessionId);
+  args.push('-');
+
+  return new Promise((resolve, reject) => {
+    // Standalone CLI processes have no desktop package identity or parent thread.
+    const env = { ...process.env };
+    for (const key of ['CODEX_WINDOWS_REGISTERED_CORE', 'CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY',
+      'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_APP_RUNTIME_CLI_PATH', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID',
+      'CODEX_TOOL_CALL_ID', 'CODEX_INTERNAL_ORIGINATOR_OVERRIDE']) delete env[key];
+    const started = Date.now();
+    const child = spawn(command, args, { cwd: member.cwd, env, windowsHide: true, shell: false });
+    let sessionId;
+    let answer = '';
+    let detail = '';
+    let turnError = '';
+    let completed = false;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (process.platform === 'win32') {
+        spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
+      } else child.kill('SIGKILL');
+    }, 300_000);
+    child.stderr.setEncoding('utf8').on('data', chunk => { detail = (detail + chunk).slice(-1800); });
+    const lines = createInterface({ input: child.stdout });
+    lines.on('line', line => {
+      let event;
+      try { event = JSON.parse(line); } catch { return; }
+      if (event.type === 'thread.started') sessionId = event.thread_id;
+      if (event.type === 'item.completed' && event.item?.type === 'agent_message') answer = event.item.text;
+      if (event.type === 'turn.failed') turnError = event.error?.message || 'Codex 执行失败';
+      if (event.type === 'turn.completed') completed = true;
+    });
+    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('close', async code => {
+      clearTimeout(timer);
+      if (timedOut || code !== 0 || turnError || !completed || !sessionId || !answer) {
+        reject(new Error(timedOut ? 'Codex 等待超时' : turnError || detail.trim() || 'Codex 未返回完整回复'));
+      } else resolve({ sessionId, answer, context:await sessionContext(sessionId, started) });
+    });
+    child.stdin.on('error', () => {}); // Early CLI exit is reported by close.
+    child.stdin.end(prompt, 'utf8');
+  });
+}

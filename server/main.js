@@ -1,0 +1,96 @@
+import { liveCodexModels } from './codex.js';
+import http from 'node:http';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { extname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Rooms } from './rooms.js';
+import { agentCatalog } from './agents.js';
+
+let port = Number(process.env.PORT || 4317);
+const data = process.env.CHAT_ROOM_DATA || join(homedir(), '.ai-chat-room');
+const dist = fileURLToPath(new URL('../dist/', import.meta.url));
+const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
+let store;
+function json(res, status, value) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(value));
+}
+async function body(req) {
+  if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new Error('请求应为 JSON');
+  const parts = [];
+  let bytes = 0;
+  for await (const part of req) {
+    bytes += part.length;
+    if (bytes > 160000) throw new Error('请求过大');
+    parts.push(part);
+  }
+  return JSON.parse(Buffer.concat(parts).toString('utf8'));
+}
+const server = http.createServer(async (req, res) => {
+  const host = req.headers.host;
+  if (!['127.0.0.1:' + port, 'localhost:' + port].includes(host) ||
+      (req.headers.origin && req.headers.origin !== 'http://' + host)) {
+    return json(res, 403, { error: '仅允许本机同源访问' });
+  }
+  const path = new URL(req.url, 'http://' + host).pathname;
+  try {
+    if (path === '/api/rooms/codex-models' && req.method === 'GET') return json(res, 200, await liveCodexModels());
+    if (path === '/api/rooms' && req.method === 'GET') {
+      return json(res, 200, { rooms: store.all().map(({id, name}) => ({id, name})), cwd: process.cwd(), defaults: [], agents: agentCatalog() });
+    }
+    if (path === '/api/rooms' && req.method === 'POST') return json(res, 201, store.create(await body(req)));
+    const profile = path.match(/^\/api\/rooms\/([a-f0-9-]+)\/members\/([\w-]+)$/);
+    if (profile && ['PATCH','DELETE'].includes(req.method)) {
+      const values = await body(req);
+      return json(res, 200, store.manageMember(profile[1], profile[2], values, req.method === 'DELETE'));
+    }
+    const modelRoute = path.match(/^\/api\/rooms\/([a-f0-9-]+)\/members\/([a-f0-9-]+)\/model$/);
+    if (modelRoute && req.method === 'POST') {
+      const input = await body(req);
+      return json(res, 200, store.setModel(modelRoute[1], modelRoute[2], input.model, input.effort));
+    }
+    const route = path.match(/^\/api\/rooms\/([a-f0-9-]+)(?:\/(messages|members|retry|pause|calls))?$/);
+    if (route) {
+      const [, id, action] = route;
+      if (!action && req.method === 'PATCH') return json(res, 200, store.rename(id, (await body(req)).name));
+      if (!action && req.method === 'DELETE') { await body(req); return json(res, 200, store.deleteRoom(id)); }
+      if (req.method === 'GET' && !action) return json(res, 200, store.view(id));
+      if (req.method === 'GET' && action === 'calls') {
+        const memberId = new URL(req.url, 'http://' + host).searchParams.get('member');
+        return json(res, 200, store.calls(id, memberId));
+      }
+      if (req.method === 'POST') {
+        const input = await body(req);
+        if (action === 'messages') return json(res, 202, store.post(id, input));
+        if (action === 'members') return json(res, 201, store.addMember(id, input));
+        if (action === 'pause') return json(res, 200, store.manualPause(id));
+        if (action === 'retry') return json(res, 202, store.retry(id));
+      }
+    }
+    if (req.method === 'GET' && (path === '/' || /^\/assets\/[\w.-]+$/.test(path))) {
+      const name = path === '/' ? 'index.html' : path.slice(1);
+      const file = readFileSync(join(dist, name));
+      res.writeHead(200, { 'Content-Type': (mime[extname(name)] || 'application/octet-stream') + '; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff' });
+      return res.end(file);
+    }
+    return json(res, 404, { error: '未找到' });
+  } catch (error) {
+    return json(res, 400, { error: error.message });
+  }
+});
+server.on('error', error => { console.error(error.message); process.exitCode = 1; });
+export function start(run) {
+  server.listen(port, '127.0.0.1', () => {
+    port = server.address().port;
+    mkdirSync(data, { recursive: true });
+    store = new Rooms(join(data, 'rooms.sqlite'), run);
+    if (!store.db.prepare('PRAGMA user_version').get().user_version) {
+      if (!store.all().length) store.create({ name: '项目协作', cwd: process.cwd() });
+      store.db.exec('PRAGMA user_version = 1');
+    }
+    console.log('群间已启动 http://127.0.0.1:' + port);
+  });
+}
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) start();

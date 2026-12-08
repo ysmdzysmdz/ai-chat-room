@@ -1,0 +1,26 @@
+{
+  "name": "ai-chat-room",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "vite build",
+    "start": "node server/main.js",
+    "prestart": "npm run build",
+    "test": "node --test test/rooms.test.js",
+    "test:web": "npm run build && node --test test/web.test.js",
+    "test:codex": "node test/live.js"
+  },
+  "dependencies": {
+    "lucide-react": "^1.88.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "vite": "^8.4.1"
+  }
+}
