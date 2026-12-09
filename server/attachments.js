@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { maxFiles, maxFileBytes, maxTotalBytes, attachmentLimitHint } from '../shared/attachments.js';
 
-function rasterType(b) {
+export function rasterType(b) {
   if (b.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex'))) return 'image/png';
   if (b[0] === 255 && b[1] === 216 && b[2] === 255) return 'image/jpeg';
   if (['GIF87a','GIF89a'].includes(b.toString('ascii',0,6))) return 'image/gif';

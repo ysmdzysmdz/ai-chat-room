@@ -12,3 +12,12 @@ test('a legacy member named 全体成员 cannot accidentally broadcast', () => {
   assert.equal(mentionToken('@all',members),'@all');
   assert.throws(() => uniqueName('全体成员',[],true));
 });
+
+test('only a leading mention list routes the message', () => {
+  const members = [{id:'静静'}, {id:'珠珠'}];
+  for (const text of ['阿斯顿撒打算@撒旦', '请 @静静 联系 a@example.com', '示例：\n@all']) {
+    assert.deepEqual(parseMentions(text, members), {text, wake_who:null});
+  }
+  assert.deepEqual(parseMentions('  @静静@珠珠 看 @全体成员 和 @撒旦', members),
+    {text:'看 @全体成员 和 @撒旦', wake_who:['静静','珠珠']});
+});

@@ -28,16 +28,31 @@ test('steward Markdown files follow group and member edits without waking member
   const retired = '也可唤醒下方群资料中列出的群管家，正文填“群资料”或“成员名单”。管家会公开答复并唤醒提问者。';
   assert.ok(!generated.includes(retired));
   store.addMember(room.id, {name:'荣荣', role:'检查文档'});
+  const welcomeText = store.get(room.id).messages.at(-1).text;
+  assert.ok(welcomeText.includes('[群指南.md](<' + guide.replaceAll('\\','/') + '>)'));
+  assert.ok(welcomeText.includes('[群成员资料.md](<' + roster.replaceAll('\\','/') + '>)'));
+  assert.doesNotMatch(welcomeText, /guide:|http:/);
+  const instructions = join(dir, room.id, '荣荣', 'SECOND-AGENTS.md');
+  assert.match(readFileSync(instructions, 'utf8'), /你是「项目协作」的成员「荣荣」。\n职责：检查文档/);
   assert.match(readFileSync(roster, 'utf8'), /荣荣（AI）：检查文档/);
+  // An existing installation can have a personal file already delivered to the session.
+  writeFileSync(instructions, '既有约定\r\n');
+  const legacy = store.get(room.id);
+  Object.assign(legacy.members.find(m => m.id === '荣荣'), {sessionId:'existing', sentSecondInstructions:true});
+  store.save(legacy);
   writeFileSync(guide, generated.replace('《群成员资料.md》。', '《群成员资料.md》。' + retired) + '\n群内使用中文。\n');
   store.db.close();
   store = new Rooms(db, run, 0);
+  const migrated = readFileSync(instructions, 'utf8');
+  assert.ok(migrated.startsWith('既有约定\r\n'));
+  assert.match(migrated, /你是「项目协作」的成员「荣荣」。\n职责：检查文档/);
   assert.equal(store.get(room.id).messages.length, 1);
   assert.equal(calls.length, 0);
   store.post(room.id, '@荣荣 阅读指南');
   await store.jobs.get(room.id);
   const history = JSON.parse(calls[0].split('如下：\n')[1]);
-  assert.deepEqual(history[0].files, [guide, roster]);
+  assert.ok(calls[0].startsWith('SECOND-AGENTS.md 全文：\n' + migrated));
+  assert.deepEqual(history[0], {seq:1, sender:'群管家', text:welcomeText, wake_who:null});
   const before = store.get(room.id).messages.length;
   store.manageMember(room.id, '荣荣', {name:'静静', role:'复核'});
   assert.match(readFileSync(roster, 'utf8'), /静静（AI）：复核/);
@@ -46,6 +61,8 @@ test('steward Markdown files follow group and member edits without waking member
   assert.doesNotMatch(readFileSync(roster, 'utf8'), /静静/);
   store.manageMember(room.id, '群管家', {name:'管家'});
   store.rename(room.id, '开发群');
+  const movedGuide = join(dir, '开发群', '管家', '群指南.md').replaceAll('\\','/');
+  assert.ok(store.get('开发群').messages[0].text.includes(movedGuide));
   const updated = readFileSync(join(dir, '开发群', '管家', '群指南.md'), 'utf8');
   assert.match(updated, /群内使用中文/);
   assert.ok(!updated.includes(retired));
@@ -96,6 +113,9 @@ test('first wake includes the instruction file without a directory announcement,
   assert.ok(existsSync(join(dir, '相亲相爱', '用户')));
   assert.ok(existsSync(join(dir, '相亲相爱', '群管家')));
   const content = '# 独立约定\n第一行\n第二行';
+  const initialProfile = readFileSync(join(initial, 'SECOND-AGENTS.md'), 'utf8');
+  assert.match(initialProfile, /你是「相亲相爱」的成员「荣荣」。/);
+  assert.doesNotMatch(initialProfile, /职责：/);
   writeFileSync(join(initial, 'SECOND-AGENTS.md'), content);
   const wake = async (room, name) => {
     store.post(room, '@' + name + ' 请处理');
@@ -105,9 +125,12 @@ test('first wake includes the instruction file without a directory announcement,
   const first = await wake('相亲相爱', '荣荣');
   assert.ok(first.prompt.includes(content));
   assert.ok(!first.prompt.includes(initial));
-  assert.doesNotMatch(first.prompt, /你的第二工作目录|主要工作目录是/);
+  assert.doesNotMatch(first.prompt, /你的第二工作目录|主要工作目录是|群管家公开资料目录|text 使用 Markdown/);
+  assert.equal(first.prompt.split('新增群消息按时间顺序如下：')[0],
+    'SECOND-AGENTS.md 全文：\n' + readFileSync(join(initial, 'SECOND-AGENTS.md'), 'utf8') + '\n');
   assert.equal(first.cwd, process.cwd());
   assert.equal(first.path, initial);
+  rmSync(join(dir, '另一群', '荣荣', 'SECOND-AGENTS.md'));
   assert.ok(!(await wake('另一群', '荣荣')).prompt.includes(content));
   writeFileSync(join(dir, '另一群', '荣荣', 'SECOND-AGENTS.md'), '稍后创建的约定');
   assert.match((await wake('另一群', '荣荣')).prompt, /稍后创建的约定/);
@@ -115,16 +138,28 @@ test('first wake includes the instruction file without a directory announcement,
   store = new Rooms(file, run, 0);
   assert.doesNotMatch((await wake('相亲相爱', '荣荣')).prompt, /第二工作目录|独立约定/);
   store.rename('相亲相爱', '新群');
-  store.manageMember('新群', '荣荣', {name:'静静'});
-  const renamed = await wake('新群', '静静');
+  assert.match(readFileSync(join(dir, '新群', '荣荣', 'SECOND-AGENTS.md'), 'utf8'), /你是「新群」的成员「荣荣」。/);
+  store.manageMember('新群', '荣荣', {name:'静静', role:'复核'});
   const moved = join(dir, '新群', '静静');
+  const instructions = join(moved, 'SECOND-AGENTS.md');
+  const edited = readFileSync(instructions, 'utf8');
+  assert.ok(edited.startsWith(content));
+  assert.match(edited, /你是「新群」的成员「静静」。\n职责：复核/);
+  assert.doesNotMatch(edited, /荣荣|相亲相爱/);
+  const renamed = await wake('新群', '静静');
+  assert.ok(renamed.prompt.includes(edited));
   assert.equal(renamed.path, moved);
   assert.equal(renamed.session, 'session-荣荣');
   assert.ok(!renamed.prompt.includes(moved));
-  assert.equal(readFileSync(join(moved, 'SECOND-AGENTS.md'), 'utf8'), content);
+  store.manageMember('新群', '静静', {name:'静静', role:''});
+  const cleared = readFileSync(instructions, 'utf8');
+  assert.doesNotMatch(cleared, /职责：/);
+  assert.ok(cleared.startsWith(content));
+  assert.ok((await wake('新群', '静静')).prompt.includes(cleared));
+  assert.doesNotMatch((await wake('新群', '静静')).prompt, /SECOND-AGENTS/);
   assert.equal(existsSync(initial), false);
   const former = store.manageMember('新群', '静静', {}, true).formerMembers[0];
-  assert.equal(readFileSync(join(former.secondWorkspace, 'SECOND-AGENTS.md'), 'utf8'), content);
+  assert.equal(readFileSync(join(former.secondWorkspace, 'SECOND-AGENTS.md'), 'utf8'), cleared);
   store.addMember('新群', {name:'静静'});
   assert.equal(store.calls('新群', '静静').length, 0);
   assert.ok(store.calls('新群', former.logId).length > 1);
@@ -208,7 +243,7 @@ test('human mentions become wake IDs in stored messages and in the actual AI pro
   assert.equal(first.memberId, '用户');
   assert.ok(Number.isFinite(Date.parse(first.at)));
   assert.deepEqual(JSON.parse(calls[0].prompt.split('如下：\n')[1]), [
-    {seq:1, sender:'群管家', text:result.messages[0].text, wake_who:null, kind:'welcome'},
+    {seq:1, sender:'群管家', text:result.messages[0].text, wake_who:null},
     {seq:2, sender:'用户', text:first.text, wake_who:room.members[0].id}
   ]);
   assert.equal(result.messages[2].text, markdown);
@@ -313,10 +348,10 @@ test('the steward welcomes a new member publicly without waking anyone', async t
   assert.deepEqual(store.calls(room.id, '文档'), []);
   assert.doesNotMatch(JSON.stringify(replySchema), /@/);
   await post('@文档 帮忙');
-  assert.match(calls[0].prompt, /你是「测试」的成员「文档」/);
+  assert.ok(calls[0].prompt.startsWith('新增群消息按时间顺序如下：'));
   assert.match(calls[0].prompt, /入群之前的群消息/);
   assert.ok(calls[0].prompt.includes(welcome.text));
-  assert.ok(calls[0].prompt.includes('text 使用 Markdown'));
+  assert.doesNotMatch(calls[0].prompt, /群管家公开资料目录|text 使用 Markdown/);
   assert.match(calls[0].prompt, /维护使用手册/);
   assert.deepEqual(store.calls(room.id, '文档').map(c => c.phase), ['reply']);
 });
@@ -374,8 +409,8 @@ test('a returning member reads profile and removal announcements on the next wak
   assert.equal(calls.length, 1);
   await post('@开发 继续');
   const unread = JSON.parse(calls[1].prompt.split('如下：\n')[1]);
-  assert.deepEqual(unread.slice(0, -1), notices.map(({seq, memberId, text, wake_who, kind}) =>
-    ({seq, sender:memberId, text, wake_who, kind})));
+  assert.deepEqual(unread.slice(0, -1), notices.map(({seq, memberId, text, wake_who}) =>
+    ({seq, sender:memberId, text, wake_who})));
 });
 test('profile and room edits preserve history and removal clears pending handoffs', async t => {
   const {room, store, calls, post} = setup(t, [reply('需要确认', '用户'), reply('请决定', '用户')]);
@@ -404,20 +439,20 @@ test('profile and room edits preserve history and removal clears pending handoff
 
 test('multiple mentions are deduplicated and queued across a pause', async t => {
   const {room, store, post, calls} = setup(t, [reply('开发完成'),reply('评审完成')],1);
-  const paused = await post('请 @开发 @评审 @开发 检查');
+  const paused = await post('@开发 @评审 @开发 请检查正文中的 @评审');
   assert.equal(paused.status, 'paused');
   assert.equal(paused.target, room.members[1].id);
-  assert.equal(paused.messages[1].text, '请 检查');
+  assert.equal(paused.messages[1].text, '请检查正文中的 @评审');
   assert.deepEqual(paused.messages[1].wake_who, room.members.slice(0, 2).map(m => m.id));
   store.retry(room.id);
   await store.jobs.get(room.id);
   assert.deepEqual(calls.map(c => c.member.id), ['开发','评审']);
   assert.match(calls[1].prompt, /本次点名来自消息 #2/);
 });
-test('all expands to the roster except the sender and preserves queued AI handoffs', async t => {
+test('all excludes the sender and steward and preserves queued AI handoffs', async t => {
   const {room, post, calls} = setup(t, [() => reply('请复核',[room.members[1].id,'用户']),reply('已读并复核')]);
   const result = await post('@全体成员 进度');
-  assert.deepEqual(result.messages[1].wake_who, room.members.filter(m => m.kind !== 'human').map(m => m.id));
+  assert.deepEqual(result.messages[1].wake_who, ['开发','评审']);
   assert.deepEqual(calls.map(c => c.member.id), ['开发','评审']);
   assert.match(calls[1].prompt, /合并回应这些点名：#2、#3/);
   assert.equal(result.status,'waiting');

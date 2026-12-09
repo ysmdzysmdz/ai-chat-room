@@ -124,9 +124,18 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await page.getByLabel('模型', {exact:true}).selectOption('@custom');
   await page.getByLabel('模型 ID').fill('model-after');
   await page.getByRole('button', {name:'保存模型'}).click();
+  await expect(page.getByRole('button', {name:'保存模型'})).toBeHidden();
+  const plainText = '阿斯顿撒打算@撒旦';
+  await page.getByLabel('群消息').fill(plainText);
+  await expect(page.getByRole('listbox',{name:'点名候选'})).toHaveCount(0);
+  await page.getByLabel('群消息').press('Enter');
+  const plainMessage = page.locator('article').filter({hasText:plainText});
+  await expect(plainMessage.locator('.body')).toHaveText(plainText);
+  await expect(plainMessage.locator('.handoff')).toHaveCount(0);
+  await page.getByLabel('群消息').fill('请核对 @示例');
   await page.getByRole('button', { name: '查看群成员' }).click();
   await page.getByRole('dialog').getByTitle('点名测试').click();
-  await expect(page.getByLabel('群消息')).toHaveValue('@测试 ');
+  await expect(page.getByLabel('群消息')).toHaveValue('@测试 请核对 @示例');
   await expect(page.getByLabel('群消息')).toBeFocused();
   await page.getByLabel('群消息').fill('@测');
   await page.getByRole('option', {name:'@测试'}).click();
@@ -211,6 +220,6 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   const broadcast = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/messages'));
   await page.getByRole('button',{name:'发送',exact:true}).click();
   assert.deepEqual((await broadcast).postDataJSON(),{text:'确认验收广播',wake_who:'@all'});
-  await expect(page.locator('article').filter({hasText:'确认验收广播'}).last().locator('.handoff')).toContainText('@测试');
+  await expect(page.locator('article').filter({hasText:'确认验收广播'}).last().locator('.handoff')).toHaveText('@测试');
   assert.deepEqual(errors, []);
 });

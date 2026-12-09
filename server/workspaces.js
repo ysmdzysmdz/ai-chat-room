@@ -1,5 +1,5 @@
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmdirSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { lstatSync, mkdirSync, renameSync, rmdirSync } from 'node:fs';
+import { basename, dirname } from 'node:path';
 
 export function uniqueName(value, others, member = false) {
   const label = member ? '成员名' : '群名';
@@ -40,15 +40,4 @@ export function moveDirectory(from, to) {
   if (dest && (dirname(from) !== dirname(to) || basename(from).toUpperCase() !== basename(to).toUpperCase() ||
       dest.ino !== lstatSync(from).ino)) throw new Error('目标工作区已存在：' + to);
   renameSync(from, to);
-}
-
-export function secondInstructions(member) {
-  if (!member.secondWorkspace || member.sentSecondInstructions) return '';
-  const file = join(member.secondWorkspace, 'SECOND-AGENTS.md');
-  const stat = lstatSync(file, { throwIfNoEntry:false });
-  if (!stat) return '';
-  if (!stat.isFile()) throw new Error('SECOND-AGENTS.md 必须是普通文件');
-  const text = readFileSync(file, 'utf8');
-  member.sentSecondInstructions = true;
-  return 'SECOND-AGENTS.md 全文：\n' + text;
 }

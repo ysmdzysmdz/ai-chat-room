@@ -8,6 +8,23 @@ export const rosterFile = memberRoster.file;
 export const steward = room => room.members.find(m => m.kind === 'bot');
 export const stewardRole = '维护群指南和群成员资料，欢迎新成员，公告群名变更以及成员移除、改名和职责变更。';
 const retiredQueryTip = '也可唤醒下方群资料中列出的群管家，正文填“群资料”或“成员名单”。管家会公开答复并唤醒提问者。';
+const instructionsFile = 'SECOND-AGENTS.md';
+const profileStart = '<!-- 成员资料自动维护 -->';
+const profileEnd = '<!-- 成员资料维护结束 -->';
+
+function memberProfile(room, member) {
+  const identity = '你是「' + room.name + '」的成员「' + member.id + '」。';
+  if (!member.role) return identity;
+  return identity + '\n职责：' + member.role.replaceAll(profileEnd, '&lt;' + profileEnd.slice(1));
+}
+
+function withProfile(previous, profile) {
+  const section = profileStart + '\n' + profile + '\n' + profileEnd;
+  const begin = previous?.indexOf(profileStart) ?? -1;
+  const end = begin < 0 ? -1 : previous.indexOf(profileEnd, begin + profileStart.length);
+  if (end >= 0) return previous.slice(0, begin) + section + previous.slice(end + profileEnd.length);
+  return (previous ? previous + '\n\n' : '') + section + '\n';
+}
 
 const guide = [
   '# 群指南', '', '## 群内发言', '',
@@ -42,7 +59,7 @@ function contents(room, file, previous) {
 function readFile(path) {
   const stat = lstatSync(path, {throwIfNoEntry:false});
   if (!stat) return null;
-  if (!stat.isFile()) throw new Error('群管家资料必须是普通文件：' + path);
+  if (!stat.isFile()) throw new Error('资料文件必须是普通文件：' + path);
   return readFileSync(path, 'utf8');
 }
 
@@ -57,14 +74,21 @@ export function saveWithGuides(room, save) {
   const directory = steward(room).secondWorkspace;
   if (!directory) return save();
   const changed = [];
+  function update(path, render) {
+    const previous = readFile(path);
+    const next = render(previous);
+    if (next === previous) return;
+    replaceFile(path, next);
+    changed.push({path, previous});
+  }
   try {
     for (const file of [guideFile, rosterFile]) {
-      const path = join(directory, file);
-      const previous = readFile(path);
-      const next = contents(room, file, previous);
-      if (next === previous) continue;
-      replaceFile(path, next);
-      changed.push({path, previous});
+      update(join(directory, file), previous => contents(room, file, previous));
+    }
+    for (const member of room.members) {
+      if (member.kind === 'ai' && member.secondWorkspace) {
+        update(join(member.secondWorkspace, instructionsFile), previous => withProfile(previous, memberProfile(room, member)));
+      }
     }
     return save();
   } catch (error) {
@@ -73,6 +97,19 @@ export function saveWithGuides(room, save) {
     }
     throw error;
   }
+}
+
+export function secondInstructions(room, member) {
+  if (!member.secondWorkspace) return '';
+  const profile = memberProfile(room, member);
+  if (member.sessionId && member.sentSecondInstructions === profile) return '';
+  const path = join(member.secondWorkspace, instructionsFile);
+  const previous = readFile(path);
+  if (previous === null) return '';
+  const text = withProfile(previous, profile);
+  if (text !== previous) replaceFile(path, text);
+  member.sentSecondInstructions = profile;
+  return instructionsFile + ' 全文：\n' + text;
 }
 
 export function readGuide(room, file) {

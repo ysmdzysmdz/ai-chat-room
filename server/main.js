@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readGuide } from './steward.js';
+import { readLocalPreview } from './file-preview.js';
 import { Rooms } from './rooms.js';
 import { runtimeReport } from './report.js';
 import { agentCatalog } from './agents.js';
@@ -66,7 +67,7 @@ const server = http.createServer(async (req, res) => {
       const input = await body(req);
       return json(res, 200, store.setModel(decodeURIComponent(modelRoute[1]), decodeURIComponent(modelRoute[2]), input.model, input.effort));
     }
-    const route = path.match(/^\/api\/rooms\/by-name\/([^/]+)(?:\/(messages|members|retry|pause|calls|guides|report|settings))?$/);
+    const route = path.match(/^\/api\/rooms\/by-name\/([^/]+)(?:\/(messages|members|retry|pause|calls|guides|files|report|settings))?$/);
     if (route) {
       const id = decodeURIComponent(route[1]);
       const action = route[2];
@@ -74,11 +75,14 @@ const server = http.createServer(async (req, res) => {
       if (!action && req.method === 'PATCH') return json(res, 200, store.rename(id, (await body(req)).name));
       if (!action && req.method === 'DELETE') { await body(req); return json(res, 200, store.deleteRoom(id)); }
       if (req.method === 'GET' && !action) return json(res, 200, store.view(id));
-      if (req.method === 'GET' && action === 'guides') {
-        const file = new URL(req.url, 'http://' + host).searchParams.get('file');
-        const text = readGuide(store.get(id), file);
-        res.writeHead(200, {'Content-Type':'text/plain; charset=utf-8', 'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff'});
-        return res.end(text);
+      if (req.method === 'GET' && (action === 'guides' || action === 'files')) {
+        const params = new URL(req.url, 'http://' + host).searchParams;
+        const room = store.get(id);
+        const preview = action === 'guides' ? {type:'text/plain; charset=utf-8', body:readGuide(room, params.get('file'))}
+          : await readLocalPreview(room, params.get('path'), params.has('image'));
+        res.writeHead(200, {'Content-Type':preview.type, 'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff',
+          'Cross-Origin-Resource-Policy':'same-origin', 'Content-Security-Policy':"default-src 'none'; sandbox"});
+        return res.end(preview.body);
       }
       if (req.method === 'GET' && action === 'calls') {
         const memberId = new URL(req.url, 'http://' + host).searchParams.get('member');

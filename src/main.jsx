@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import { createRoot } from 'react-dom/client';
 import { maxFiles, maxFileBytes, maxTotalBytes, attachmentLimitHint } from '../shared/attachments.js';
-import { broadcastId, broadcastLabel, mentionToken, parseMentions } from '../shared/mentions.js';
+import { broadcastId, broadcastLabel, mentionPrefix, mentionToken, parseMentions } from '../shared/mentions.js';
 import {defaultSandbox, sandboxModes} from '../shared/permissions.js';
 import { findGuide, guideLink, memberRoster, roomGuide } from '../shared/guide-links.js';
 import { AtSign, Check, ChevronRight, Code2, FileText, Folder, Hash, Layers2, Menu, MessageSquare, MessagesSquare, Plus, ScanLine, Send, SquareTerminal, UserRound, UsersRound, X } from 'lucide-react';
@@ -83,12 +83,44 @@ function encodeFile(file) {
     reader.readAsDataURL(file);
   });
 }
-const guideUrl = (roomId, file) => '/api/rooms' + roomPath(roomId) + '/guides?file=' + encodeURIComponent(file);
-// Message text is untrusted. Admit only HTTP(S) and the two exact guide IDs.
-// Markdown images are labels, not automatic requests.
+function previewUrl(roomId, file) {
+  const guide = findGuide(file);
+  const query = guide ? '/guides?file=' + encodeURIComponent(guide.file) : '/files?path=' + encodeURIComponent(file);
+  return '/api/rooms' + roomPath(roomId) + query;
+}
+// In a filesystem path "%20" can be the literal filename. Preserve it before
+// the Markdown renderer applies its normal URL encoding to link destinations.
+function preservePathPercents() {
+  function visit(node) {
+    if (['link','definition','image'].includes(node.type) && /^(?:[a-z]:[\\/]|\/(?!\/))/i.test(node.url))
+      node.url = node.url.replaceAll('%', '%25');
+    node.children?.forEach(visit);
+  }
+  return visit;
+}
+function localPath(href) {
+  if (/^file:\/\/\//i.test(href)) {
+    try {
+      const url = new URL(href);
+      if (url.hostname || url.search || url.hash) return '';
+      href = url.pathname.replace(/^\/([a-z]:\/)/i, '$1');
+    } catch { return ''; }
+  }
+  if (!/^(?:[a-z]:(?:\/|%5c)|\/(?!\/))/i.test(href)) return '';
+  try {
+    const path = decodeURIComponent(href).replace(/^\/(?=[a-z]:[\\/])/i, '');
+    return /^[\\/]{2}|[\x00-\x1f]/.test(path) ? '' : path;
+  } catch { return ''; }
+}
+function localFileHref(path) {
+  const windows = /^[a-z]:[\\/]/i.test(path);
+  const parts = (windows ? path.replaceAll('\\', '/') : path).split('/');
+  return (windows ? 'file:///' : 'file://') + parts.map((part, index) =>
+    windows && index === 0 ? part : encodeURIComponent(part)).join('/');
+}
 function chatUrl(url, key) {
-  if (key !== 'href') return '';
-  if (findGuide(url)) return url;
+  if (key !== 'href' && key !== 'src') return '';
+  if (localPath(url) || (key === 'href' && findGuide(url))) return url;
   try {
     const parsed = new URL(url);
     return ['http:', 'https:'].includes(parsed.protocol) ? parsed.href : '';
@@ -98,34 +130,55 @@ const MarkdownBody = React.memo(function MarkdownBody({text, roomId, openGuide})
   const components = useMemo(() => ({
     a: ({href, children}) => {
       const guide = findGuide(href);
-      if (guide) return <a className="guide-link" href={guideUrl(roomId, guide.file)} onClick={event => {
-        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !openGuide) return;
+      const file = guide ? href : localPath(href);
+      if (file) return <a className="guide-link" title={guide ? guide.file : file}
+        href={guide ? previewUrl(roomId, file) : localFileHref(file)} onClick={event => {
+        if (!openGuide || (guide && (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey))) return;
         event.preventDefault();
-        openGuide(guide.file);
+        openGuide(file);
       }}><FileText size={14} aria-hidden="true"/>{children}</a>;
       return href ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> : <span>{children}</span>;
     },
-    img: ({alt}) => <span className="md-image-label">[图片{alt ? '：' + alt : ''}]</span>
+    img: ({src, alt}) => {
+      if (!src) return <span className="md-image-label">[图片{alt ? '：' + alt : ''}]</span>;
+      const path = localPath(src);
+      return <img className="preview-image" src={path ? previewUrl(roomId, path) + '&image=1' : src}
+        alt={alt || '图片'} loading="lazy" referrerPolicy="no-referrer"/>;
+    }
   }), [roomId, openGuide]);
-  return <div className="body markdown-body"><Markdown skipHtml urlTransform={chatUrl} components={components}>{text}</Markdown></div>;
+  return <div className="body markdown-body"><Markdown skipHtml remarkPlugins={[preservePathPercents]} urlTransform={chatUrl} components={components}>{text}</Markdown></div>;
 });
 function GuidePreview({roomId, file, close, openGuide}) {
-  const [text, setText] = useState(null);
+  const [preview, setPreview] = useState(null);
   const [error, setError] = useState('');
   useEffect(() => {
     const request = new AbortController();
-    fetch(guideUrl(roomId, file), {signal:request.signal})
-      .then(response => {
-        if (!response.ok) throw new Error('读取群文档失败');
-        return response.text();
+    let imageUrl;
+    fetch(previewUrl(roomId, file), {signal:request.signal})
+      .then(async response => {
+        if (!response.ok) throw new Error((await response.json()).error || '读取文档失败');
+        if (response.headers.get('Content-Type')?.startsWith('image/')) {
+          const blob = await response.blob();
+          if (request.signal.aborted) return;
+          imageUrl = URL.createObjectURL(blob);
+          setPreview({imageUrl});
+        } else {
+          const text = await response.text();
+          if (!request.signal.aborted) setPreview({text});
+        }
       })
-      .then(setText, e => { if (!request.signal.aborted) setError(e.message); });
-    return () => request.abort();
+      .catch(e => { if (!request.signal.aborted) setError(e.message); });
+    return () => {
+      request.abort();
+      if (imageUrl) URL.revokeObjectURL(imageUrl);
+    };
   }, [roomId, file]);
-  return <Modal title={file} close={close} className="guide-dialog">
+  const name = findGuide(file)?.file ?? file.split(/[\\/]/).pop();
+  return <Modal title={name} close={close} className="guide-dialog">
     <div className="guide-content">
-      {error ? <p role="alert" className="error">{error}</p> : text === null ? <p role="status">正在读取…</p> :
-        <MarkdownBody text={text} roomId={roomId} openGuide={openGuide}/>}
+      {error ? <p role="alert" className="error">{error}</p> : !preview ? <p role="status">正在读取…</p> :
+        preview.imageUrl ? <img className="preview-image" src={preview.imageUrl} alt={name}/> :
+        /\.(md|markdown)$/i.test(name) ? <MarkdownBody text={preview.text} roomId={roomId} openGuide={openGuide}/> : <pre>{preview.text}</pre>}
     </div>
   </Modal>;
 }
@@ -421,8 +474,8 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   useEffect(() => { tail.current?.scrollIntoView({ block: 'nearest' }); }, [room?.messages.length, room?.target]);
   function updated(next) { revision.current++; setRoom(next); }
   function mention(member) {
-    const start = completion?.start ?? input.current.selectionStart;
-    const end = completion?.end ?? input.current.selectionEnd;
+    const start = completion?.start ?? mentionPrefix(draft, room.members).end;
+    const end = completion?.end ?? start;
     const token = mentionToken(member.id, room.members) + ' ';
     setDraft(draft.slice(0,start) + token + draft.slice(end));
     setPanel(''); setCompletion(null);
@@ -430,8 +483,10 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   }
   function detectMention(el) {
     const pos = el.selectionStart;
-    const match = el.value.slice(0,pos).match(/(?<![a-zA-Z0-9_.])@([^@\s，,:：。！？!?、；;]*)$/u);
-    setCompletion(match && el.selectionEnd === pos ? {start:pos-match[0].length,end:pos,query:match[1]} : null);
+    const match = el.value.slice(0,pos).match(/@([^@\s，,:：。！？!?、；;]*)$/u);
+    const start = match?.index;
+    const inPrefix = match && mentionPrefix(el.value.slice(0,start), room.members).end === start;
+    setCompletion(inPrefix && el.selectionEnd === pos ? {start,end:pos,query:match[1]} : null);
     setChoice(0);
   }
   async function pauseConversation() {

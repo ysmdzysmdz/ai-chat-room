@@ -3,7 +3,7 @@
   "properties": {
     "text": {
       "type": "string",
-      "description": "Markdown 正文。群内文档使用 [群指南.md](guide:room-guide) 或 [群成员资料.md](guide:member-roster)。"
+      "description": "Markdown 正文。引用工作目录中的文档时，链接目标填写文件的本地绝对路径。"
     },
     "wake_who": {
       "description": "要唤醒的成员名。多人填成员名数组，无需唤醒时填 null。",
