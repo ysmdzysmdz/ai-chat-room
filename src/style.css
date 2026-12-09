@@ -139,3 +139,18 @@ form .hint+label{margin-top:14px}
 .sent-file button{background:transparent;padding:4px}
 .sent-file img,.sent-file pre{display:block;width:100%;max-width:360px;max-height:260px;object-fit:contain}
 .sent-file pre{overflow:auto;white-space:pre-wrap}
+
+.markdown-body{white-space:normal;min-width:0}
+.markdown-body :where(p,blockquote,pre,ul,ol,h1,h2,h3,h4,h5,h6){margin:0 0 .55em}
+.markdown-body :where(p,li){white-space:pre-line}
+.markdown-body :where(ul,ol){padding-inline-start:1.55em}
+.markdown-body :where(ul,ol) :where(ul,ol){margin:0}
+.markdown-body :where(h1,h2,h3,h4,h5,h6){line-height:1.4;font-weight:650}
+.markdown-body h1{font-size:1.3em}.markdown-body h2{font-size:1.18em}
+.markdown-body blockquote{padding-inline-start:.8em;border-inline-start:3px solid var(--line);color:#50665a}
+.markdown-body code{font-size:.9em;background:#eef3ef;padding:.1em .28em;border-radius:4px}
+.markdown-body pre{max-width:100%;overflow-x:auto;white-space:pre;background:#eef3ef;padding:.7em .9em;border-radius:8px}
+.markdown-body pre code{background:transparent;padding:0;overflow-wrap:normal}
+.markdown-body a{color:var(--green);text-decoration:underline}
+.markdown-body .md-image-label{color:#596b60}
+.markdown-body :last-child{margin-bottom:0}

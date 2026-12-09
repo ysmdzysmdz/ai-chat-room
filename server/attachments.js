@@ -33,3 +33,28 @@ export function decodeFiles(input = []) {
     return {meta,bytes};
   });
 }
+
+
+// Prefer the newest unread messages when an accumulation exceeds one turn's budget.
+// Reverse the selected batches back to chronological order for the prompt and CLI.
+export function turnImages(db, roomId, messages) {
+  const batches = [];
+  let count = 0, total = 0;
+  const get = db.prepare('SELECT type,bytes FROM attachments WHERE roomId=? AND id=? AND length(bytes)<=?');
+  for (let i = messages.length - 1; i >= 0 && count < maxFiles; i--) {
+    const batch = [];
+    for (const file of messages[i].attachments || []) {
+      if (count >= maxFiles || !file.type?.startsWith('image/') || !Number.isSafeInteger(file.size) ||
+          file.size <= 0 || file.size > Math.min(maxFileBytes, maxTotalBytes-total)) continue;
+      const row = get.get(roomId, file.id, file.size);
+      if (!row || row.type !== file.type || row.bytes.length !== file.size) continue;
+      const bytes = Buffer.from(row.bytes);
+      if (rasterType(bytes) !== row.type) continue;
+      batch.push({id:file.id, type:row.type, bytes});
+      count++;
+      total += bytes.length;
+    }
+    if (batch.length) batches.push(batch);
+  }
+  return batches.reverse().flat();
+}

@@ -197,19 +197,35 @@ test('group notes, targeted delivery, handoff and independent resume', async t =
   assert.equal(result.messages.length, 7);
 });
 test('human mentions become wake IDs in stored messages and in the actual AI prompt', async t => {
-  const { room, post, calls } = setup(t, [reply('正文里提到 @评审'), reply('收到')]);
+  const markdown = ['代码示例：', '```text', '@评审', '```'].join('\n');
+  const { room, post, calls } = setup(t, [reply(markdown), reply('收到')]);
   const result = await post('@开发 请联系 a@example.com\n保留这行');
   const first = result.messages[1];
   assert.equal(first.text, '请联系 a@example.com\n保留这行');
   assert.equal(first.wake_who, room.members[0].id);
   assert.equal(Object.hasOwn(first, 'to'), false);
-  assert.deepEqual(JSON.parse(calls[0].prompt.split('如下：\n')[1]), result.messages.slice(0, 2));
-  assert.equal(result.messages[2].text, '正文里提到 @评审');
+  assert.equal(first.author, 'user');
+  assert.equal(first.memberId, '用户');
+  assert.ok(Number.isFinite(Date.parse(first.at)));
+  assert.deepEqual(JSON.parse(calls[0].prompt.split('如下：\n')[1]), [
+    {seq:1, sender:'群管家', text:result.messages[0].text, wake_who:null, kind:'welcome'},
+    {seq:2, sender:'用户', text:first.text, wake_who:room.members[0].id}
+  ]);
+  assert.equal(result.messages[2].text, markdown);
   assert.equal(result.messages[2].wake_who, null);
   assert.equal(calls.length, 1);
   const ping = await post('@开发');
   assert.equal(ping.messages[3].text, '');
   assert.equal(ping.messages[3].wake_who, room.members[0].id);
+});
+test('AI sees the sender name at posting time rather than the current profile', async t => {
+  const {room, store, calls, post} = setup(t, [reply('收到')]);
+  await post('改名前的发言');
+  store.manageMember(room.id, '用户', {name:'小林'});
+  await post('@开发 改名后的发言');
+  const messages = JSON.parse(calls[0].prompt.split('如下：\n')[1]);
+  assert.equal(messages.find(m => m.text === '改名前的发言').sender, '用户');
+  assert.equal(messages.find(m => m.text === '改名后的发言').sender, '小林');
 });
 test('invalid format gets one repair in original session', async t => {
   const { post, calls } = setup(t, ['plain text', reply('修正')]);
@@ -355,7 +371,8 @@ test('a returning member reads profile and removal announcements on the next wak
   assert.equal(calls.length, 1);
   await post('@开发 继续');
   const unread = JSON.parse(calls[1].prompt.split('如下：\n')[1]);
-  assert.deepEqual(unread.slice(0, -1), notices);
+  assert.deepEqual(unread.slice(0, -1), notices.map(({seq, memberId, text, wake_who, kind}) =>
+    ({seq, sender:memberId, text, wake_who, kind})));
 });
 test('profile and room edits preserve history and removal clears pending handoffs', async t => {
   const {room, store, calls, post} = setup(t, [reply('需要确认', '用户'), reply('请决定', '用户')]);
@@ -396,7 +413,7 @@ test('multiple mentions are deduplicated and queued across a pause', async t => 
 });
 test('all expands to the roster except the sender and preserves queued AI handoffs', async t => {
   const {room, post, calls} = setup(t, [() => reply('请复核',[room.members[1].id,'用户']),reply('已读并复核')]);
-  const result = await post('@all 进度');
+  const result = await post('@全体成员 进度');
   assert.deepEqual(result.messages[1].wake_who, room.members.filter(m => m.kind !== 'human').map(m => m.id));
   assert.deepEqual(calls.map(c => c.member.id), ['开发','评审']);
   assert.match(calls[1].prompt, /合并回应这些点名：#2、#3/);

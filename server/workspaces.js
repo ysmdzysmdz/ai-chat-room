@@ -10,7 +10,7 @@ export function uniqueName(value, others, member = false) {
   if (name !== name.trim() || /[<>:"/\\|?*\x00-\x1f]|\.$/u.test(name) ||
       /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])(?:\s*\.|$)/iu.test(name))
     throw new Error(label + '必须是有效的 Windows 文件夹名');
-  if (member && (/[\s@，,:：]/u.test(name) || /^(user|system|all)$/i.test(name)))
+  if (member && (/[\s@，,:：]/u.test(name) || /^(user|system|all|全体成员)$/i.test(name)))
     throw new Error('成员名含点名分隔符或保留名称');
   if (others.some(other => other.toUpperCase() === name.toUpperCase())) throw new Error(label + '已存在');
   return name;

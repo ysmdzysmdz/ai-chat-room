@@ -1,9 +1,9 @@
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync, readFileSync } from 'node:fs';
-import { glob, open } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { glob, open, mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import {sandboxMode} from '../shared/permissions.js';
 import { fileURLToPath } from 'node:url';
@@ -129,7 +129,43 @@ export async function sessionContext(sessionId, since, home = process.env.CODEX_
   return null;
 }
 
-export function runCodex(member, prompt, { correction = false } = {}) {
+export async function runCodex(member, prompt, {correction = false, images = []} = {}) {
+  if (!images.length) return runCodexTurn(member, prompt, correction, []);
+  const dir = await mkdtemp(join(resolve(tmpdir()), 'room-images-')).catch(() => {
+    throw new Error('无法创建本轮图片临时目录');
+  });
+  const paths = [];
+  function redact(text) {
+    for (const [i, path] of [...paths, dir].entries()) {
+      const replacement = i === paths.length ? '[临时图片目录]' : '[图片 ' + (i + 1) + ']';
+      for (const spelling of new Set([path, path.replaceAll('\\','/'), JSON.stringify(path).slice(1,-1)]))
+        text = text.replaceAll(spelling, replacement);
+    }
+    return text;
+  }
+  let failed = false;
+  try {
+    const extensions = {'image/png':'png','image/jpeg':'jpg','image/gif':'gif','image/webp':'webp'};
+    for (const [index, image] of images.entries()) {
+      const ext = extensions[image.type];
+      if (!ext) throw new Error('不支持的图片格式');
+      const path = join(dir, (index + 1) + '.' + ext);
+      paths.push(path);
+      await writeFile(path, image.bytes, {flag:'wx', mode:0o600});
+    }
+    const result = await runCodexTurn(member, prompt, correction, paths);
+    return {...result, answer:redact(result.answer)};
+  } catch (e) {
+    failed = true;
+    throw new Error(redact(e.message));
+  } finally {
+    await rm(dir, {recursive:true, force:true, maxRetries:3}).catch(() => {
+      if (!failed) throw new Error('本轮图片临时目录清理失败');
+    });
+  }
+}
+
+function runCodexTurn(member, prompt, correction, imagePaths) {
   const [command, ...args] = executable();
   const sandbox = sandboxMode(member.permission);
   args.push('exec', '--sandbox', sandbox);
@@ -139,6 +175,7 @@ export function runCodex(member, prompt, { correction = false } = {}) {
   if (member.model) args.push('--model', member.model);
   args.push('--json', '--skip-git-repo-check');
   if (!correction) args.push('--output-schema', fileURLToPath(new URL('./reply.schema.json', import.meta.url)));
+  for (const path of imagePaths) args.push('--image', path);
   if (member.sessionId) args.push(member.sessionId);
   args.push('-');
 

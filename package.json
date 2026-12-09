@@ -10,15 +10,16 @@
     "build": "vite build",
     "start": "node server/main.js",
     "prestart": "npm run build",
-    "test": "node --test test/rooms.test.js",
-    "test:web": "npm run build && node --test test/web.test.js",
-    "test:attachments": "npm run build && node --test test/attachments.test.js",
+    "test": "node --test test/rooms.test.js test/broadcast.test.js",
+    "test:web": "npm run build && node --test test/web.test.js test/markdown.test.js",
+    "test:attachments": "npm run build && node --test test/attachments.test.js test/image-delivery.test.js",
     "test:codex": "node test/live.js"
   },
   "dependencies": {
     "lucide-react": "^1.88.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.2",

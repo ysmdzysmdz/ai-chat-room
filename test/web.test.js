@@ -129,8 +129,9 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await page.getByLabel('群消息').fill('@测');
   await page.getByRole('option', {name:'@测试'}).click();
   await expect(page.getByLabel('群消息')).toHaveValue('@测试 ');
-  await page.getByLabel('群消息').pressSequentially('@all');
-  await expect(page.getByRole('option', {name:/@all/})).toBeVisible();
+  await page.getByLabel('群消息').fill('@all');
+  await page.getByRole('option', {name:'@全体成员',exact:true}).click();
+  await expect(page.getByLabel('群消息')).toHaveValue('@全体成员 ');
   await page.getByLabel('群消息').fill('@测试 请核对');
   const sending = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/messages'));
   await page.getByRole('button', { name: '发送', exact:true }).click();
@@ -193,5 +194,13 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   page.once('dialog', d => d.accept());
   await page.getByRole('button', {name:'删除群聊'}).click();
   await expect(page.getByRole('heading', {name:'界面验收 #1%'})).toBeVisible();
+  await page.getByRole('button',{name:'点名成员',exact:true}).click();
+  await page.getByRole('dialog',{name:'点名成员'}).getByRole('button',{name:'@全体成员',exact:true}).click();
+  await expect(page.getByLabel('群消息')).toHaveValue('@全体成员 ');
+  await page.getByLabel('群消息').fill('@全体成员 确认验收广播');
+  const broadcast = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/messages'));
+  await page.getByRole('button',{name:'发送',exact:true}).click();
+  assert.deepEqual((await broadcast).postDataJSON(),{text:'确认验收广播',wake_who:'@all'});
+  await expect(page.locator('article').filter({hasText:'确认验收广播'}).last().locator('.handoff')).toContainText('@测试');
   assert.deepEqual(errors, []);
 });

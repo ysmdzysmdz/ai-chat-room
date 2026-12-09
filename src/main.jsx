@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
+import Markdown from 'react-markdown';
 import { createRoot } from 'react-dom/client';
 import { maxFiles, maxFileBytes, maxTotalBytes, attachmentLimitHint } from '../shared/attachments.js';
-import { parseMentions } from '../shared/mentions.js';
+import { broadcastId, broadcastLabel, mentionToken, parseMentions } from '../shared/mentions.js';
 import {defaultSandbox, sandboxModes} from '../shared/permissions.js';
 import { AtSign, Check, ChevronRight, Code2, Folder, Hash, Layers2, Menu, MessageSquare, MessagesSquare, Plus, ScanLine, Send, SquareTerminal, UserRound, UsersRound, X } from 'lucide-react';
 import './style.css';
@@ -81,8 +82,23 @@ function encodeFile(file) {
     reader.readAsDataURL(file);
   });
 }
+// Message text is untrusted. Only explicit HTTP(S) links are interactive;
+// Markdown images never fetch a URL. Room attachments have their own viewer.
+function chatUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return ['http:', 'https:'].includes(parsed.protocol) ? parsed.href : '';
+  } catch { return ''; }
+}
+const markdownComponents = {
+  a: ({href, children}) => href ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> : <span>{children}</span>,
+  img: ({alt}) => <span className="md-image-label">[图片{alt ? '：' + alt : ''}]</span>
+};
+const MarkdownBody = React.memo(function MarkdownBody({text}) {
+  return <div className="body markdown-body"><Markdown skipHtml urlTransform={chatUrl} components={markdownComponents}>{text}</Markdown></div>;
+});
 function MessageBody({message, roomId}) {
-  if (message.kind !== 'welcome') return <>{message.text && <div className="body">{message.text}</div>}
+  if (message.kind !== 'welcome') return <>{message.text && <MarkdownBody text={message.text}/>}
     {message.attachments?.map(file => {
       const href = '/api/rooms' + roomPath(roomId) + '/attachments/' + file.id;
       return <div className="sent-file" key={file.id}><a href={href} download={file.name}>下载 · {file.name}</a>
@@ -376,7 +392,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   function mention(member) {
     const start = completion?.start ?? input.current.selectionStart;
     const end = completion?.end ?? input.current.selectionEnd;
-    const token = (member.id === '@all' ? '@all' : '@' + member.id) + ' ';
+    const token = mentionToken(member.id, room.members) + ' ';
     setDraft(draft.slice(0,start) + token + draft.slice(end));
     setPanel(''); setCompletion(null);
     requestAnimationFrame(() => { input.current?.focus(); input.current?.setSelectionRange(start + token.length,start + token.length); });
@@ -409,7 +425,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   }
   if (!room) return <main className="loading">{error || '正在打开群聊…'}</main>;
   const members = [...room.members].sort((a,b) => Number(b.kind === 'bot') - Number(a.kind === 'bot'));
-  const options = completion ? [{id:'@all',role:'全体成员'}, ...members].filter(m =>
+  const options = completion ? [{id:broadcastId,role:'全体成员'}, ...members].filter(m =>
     (m.id + ' ' + (m.role || '')).toLowerCase().includes(completion.query.toLowerCase())) : [];
   const profile = members.find(m => panel === 'profile-' + m.id);
   const running = room.status === 'running';
@@ -455,7 +471,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
         {room.status === 'paused' && room.target && <button className="resume" disabled={busy} onClick={() => send(true)}>继续本轮接力</button>}
         <div className="composer">{completion && <div className="mention-popup" role="listbox" aria-label="点名候选">
           {options.length ? options.map((m,i) => <button role="option" aria-selected={choice === i} key={m.id}
-            onMouseDown={e => e.preventDefault()} onClick={() => mention(m)}>{m.id === '@all' ? '@all' : '@' + m.id} {m.id === '@all' && '· 全体成员'}</button>) : <small>没有匹配的成员</small>}</div>}<textarea ref={input} aria-label="群消息" value={draft} rows="2" maxLength={24000}
+            onMouseDown={e => e.preventDefault()} onClick={() => mention(m)}>{m.id === broadcastId ? broadcastLabel : '@' + m.id + (m.id === '全体成员' ? '（个人）' : '')}</button>) : <small>没有匹配的成员</small>}</div>}<textarea ref={input} aria-label="群消息" value={draft} rows="2" maxLength={24000}
           onPaste={pasteFiles} readOnly={busy} onChange={e => { setDraft(e.target.value); detectMention(e.target); }} onClick={e => detectMention(e.target)} onBlur={() => setCompletion(null)} placeholder="输入消息，或 @成员 分配任务…"
           onKeyUp={e => { if (['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) detectMention(e.target); }}
           onKeyDown={e => {
@@ -494,7 +510,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
       updated(await api(roomPath(id) + '/members/' + encodeURIComponent(editingMember.id) + '/model', values))}/>}
     {panel === 'log' && <RoomLog room={room} close={() => setPanel('')}/>}
     {panel === 'roster' && <Modal title="群聊信息" close={() => setPanel('')}>{roster}</Modal>}
-    {panel === 'mention' && <Modal title="点名成员" close={() => setPanel('')}>{members.map((m,i) => <button className="member" key={m.id} onClick={() => mention(m)}><Avatar index={i} user={m.kind === 'human'}/><span><strong>{m.id}</strong><small>{m.role}</small></span></button>)}</Modal>}
+    {panel === 'mention' && <Modal title="点名成员" close={() => setPanel('')}><button className="member" onClick={() => mention({id:broadcastId})}><UsersRound size={18}/><strong>{broadcastLabel}</strong></button>{members.map((m,i) => <button className="member" key={m.id} onClick={() => mention(m)}><Avatar index={i} user={m.kind === 'human'}/><span><strong>{m.id}{m.id === '全体成员' && '（个人）'}</strong><small>{m.role}</small></span></button>)}</Modal>}
   </div>;
 }
 
