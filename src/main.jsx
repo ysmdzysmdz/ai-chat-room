@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { parseMentions } from '../shared/mentions.js';
 import { AtSign, Check, ChevronRight, Code2, Folder, Hash, Layers2, Menu, MessageSquare, MessagesSquare, Plus, ScanLine, Send, SquareTerminal, UserRound, UsersRound, X } from 'lucide-react';
 import './style.css';
 
@@ -22,8 +23,10 @@ function Modal({ title, close, children, className }) {
     <div className="dialog-head"><h2>{title}</h2><button className="icon" aria-label="关闭" onClick={close}><X/></button></div>{children}
   </dialog>;
 }
-const phases = {join:'入群初始化', reply:'群聊回复', format:'回复格式修正', handoff:'交接目标修正', lookup:'私下查询结果'};
+const phases = {join:'入群初始化', reply:'群聊回复', format:'回复格式修正', handoff:'唤醒目标修正', lookup:'私下查询结果'};
 const callStates = {running:'调用中', completed:'已返回', failed:'调用失败', interrupted:'已中断'};
+
+const roomPath = id => '/by-name/' + encodeURIComponent(id);
 
 function MemberContext({ roomId, member }) {
   const [calls, setCalls] = useState(null);
@@ -31,11 +34,11 @@ function MemberContext({ roomId, member }) {
   const [revision, refresh] = useState(0);
   useEffect(() => {
     let active = true;
-    api('/' + roomId + '/calls?member=' + encodeURIComponent(member.id))
+    api(roomPath(roomId) + '/calls?member=' + encodeURIComponent(member.logId || member.id))
       .then(rows => { if (active) { setCalls(rows); setError(''); } })
       .catch(e => { if (active) setError(e.message); });
     return () => { active = false; };
-  }, [roomId, member.id, member.cursor, member.introStatus, revision]);
+  }, [roomId, member.id, member.logId, member.cursor, revision]);
   return <>
     <div className="log-meta"><span>群消息进度 · {member.cursor ? '至 #' + member.cursor : '尚未处理'}</span>
       <button onClick={() => refresh(n => n + 1)}>刷新记录</button></div>
@@ -58,28 +61,83 @@ function ContextUsage({message}) {
   return <small className="context-usage">{c ? '上下文 ' + c.used.toLocaleString() + ' / ' + c.capacity.toLocaleString() +
     ' tokens（' + Math.round(c.used / c.capacity * 100) + '%）' : '上下文用量未提供'}</small>;
 }
-function recipients(message, name) {
-  return message.mentions?.map(m => '@' + m.name).join(' ') || (message.to ? '@' + (message.toName || name(message.to) || message.to) : '');
+function recipients(message) {
+  const ids = Array.isArray(message.wake_who) ? message.wake_who : [message.wake_who];
+  return ids.map(id => '@' + id).join(' ');
+}
+function MessageBody({message, roomId}) {
+  if (message.kind !== 'welcome') return <div className="body">{message.text}</div>;
+  return <div className="body">{message.text.split(/(《群指南\.md》|《群成员资料\.md》)/u).map((part, i) => {
+    if (part !== '《群指南.md》' && part !== '《群成员资料.md》') return part;
+    const file = part.slice(1, -1);
+    return <a key={i} href={'/api/rooms' + roomPath(roomId) + '/guides?file=' + encodeURIComponent(file)} target="_blank" rel="noreferrer">{part}</a>;
+  })}</div>;
 }
 function RoomLog({ room, close }) {
   const [memberId, setMemberId] = useState('');
   const historyMembers = [...room.members, ...(room.formerMembers || [])];
-  const member = historyMembers.find(m => m.id === memberId);
-  const name = id => room.members.find(m => m.id === id)?.name || id;
+  const member = historyMembers.find(m => (m.logId || m.id) === memberId);
+
   return <Modal title="群聊日志" close={close} className="log-dialog">
     <select aria-label="日志视图" value={memberId} onChange={e => setMemberId(e.target.value)}>
       <option value="">完整聊天记录（{room.messages.length}）</option>
       <optgroup label="成员实际上下文">{historyMembers.filter(m => m.kind === 'ai').map(m =>
-        <option key={m.id} value={m.id}>{m.name} · 成员上下文</option>)}</optgroup>
+        <option key={m.logId || m.id} value={m.logId || m.id}>{m.id}{m.logId ? '（已移除）' : ''} · 成员上下文</option>)}</optgroup>
     </select>
     <div className="log-content" key={memberId}>{member ? <MemberContext roomId={room.id} member={member}/> :
       room.messages.length ? room.messages.map(m => <section className="log-message" key={m.seq}>
-        <div className="log-meta"><strong>#{m.seq}　{m.author === 'system' ? '系统' : m.authorName || (m.author === 'user' ? name(m.memberId) : m.author)}{m.to && ' → ' + recipients(m,name)}</strong>
+        <div className="log-meta"><strong>#{m.seq}　{m.author === 'system' ? '系统' : m.authorName || (m.author === 'user' ? m.memberId : m.author)}{m.wake_who && ' → ' + recipients(m)}</strong>
           {m.at && <time>{new Date(m.at).toLocaleString('zh-CN')}</time>}</div>
-        <div className="body">{m.text}</div><ContextUsage message={m}/>{m.failed && <small className="error">交接失败</small>}
+        <MessageBody message={m} roomId={room.id}/><ContextUsage message={m}/>{m.failed && <small className="error">唤醒失败</small>}
       </section>) : <p className="hint">暂无群消息</p>}</div>
   </Modal>;
 }
+function DirectoryPicker({ cwd, close, select }) {
+  const [request, setRequest] = useState({ path: cwd });
+  const [listing, setListing] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const currentPath = useRef(null);
+
+  useEffect(() => {
+    let active = true;
+    api('/directories', request).then(result => {
+      if (active) setListing(result);
+    }).catch(e => {
+      if (active) setError(e.message);
+    }).finally(() => {
+      if (active) setLoading(false);
+    });
+    return () => { active = false; };
+  }, [request]);
+  useEffect(() => { currentPath.current?.focus(); }, [listing]);
+
+  function browse(path) {
+    setLoading(true);
+    setError('');
+    setRequest({ path });
+  }
+
+  return <Modal title="选择工作目录" close={close} className="directory-dialog">
+    {listing && <>
+      <p tabIndex={-1} ref={currentPath} className="directory-path"><code>{listing.path ?? '所有驱动器'}</code></p>
+      <div className="directory-nav">
+        {listing.parent && <button onClick={() => browse(listing.parent)} disabled={loading}>上一级</button>}
+        {listing.windows && listing.path !== null && <button onClick={() => browse(null)} disabled={loading}>所有驱动器</button>}
+      </div>
+      {listing.entries.length > 0 ? <ul className="directory-list" aria-label="子目录">
+        {listing.entries.map(entry => <li key={entry.path}><button disabled={loading} onClick={() => browse(entry.path)}>
+          <Folder size={16}/><span>{entry.name}</span><ChevronRight size={16}/>
+        </button></li>)}
+      </ul> : <p className="hint">没有子目录</p>}
+    </>}
+    {loading && <p className="hint" role="status">正在读取目录…</p>}
+    {error && <p className="error" role="alert">{error}</p>}
+    {error && !listing && <button className="directory-fallback" onClick={() => browse()}>打开启动目录</button>}
+    <button className="primary full" disabled={loading || !listing?.path} onClick={() => select(listing.path)}>选择此目录</button>
+  </Modal>;
+}
+
 function Setup({ type, cwd, close, save, agents = [], member }) {
   const group = type === 'room';
   const editing = type === 'model';
@@ -99,6 +157,15 @@ function Setup({ type, cwd, close, save, agents = [], member }) {
   const selected = models.find(m => m.id === model);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [directory, setDirectory] = useState(cwd);
+  const [pickingDirectory, setPickingDirectory] = useState(false);
+  const directoryButton = useRef(null);
+
+  function closeDirectoryPicker() {
+    setPickingDirectory(false);
+    requestAnimationFrame(() => directoryButton.current?.focus());
+  }
+
   async function submit(event) {
     event.preventDefault();
     const values = Object.fromEntries(new FormData(event.currentTarget));
@@ -107,8 +174,8 @@ function Setup({ type, cwd, close, save, agents = [], member }) {
     setBusy(true);
     try { await save(values); close(); } catch (e) { setError(e.message); setBusy(false); }
   }
-  return <Modal title={group ? '新建群聊' : editing ? member.name + '的模型设置' : '添加 AI 成员'} close={close}><form onSubmit={submit}>
-    {!editing && <label>{group ? '群聊名称' : '成员名称'}<input name="name" required maxLength={group ? 60 : 30} autoFocus placeholder={group ? '例如：产品开发' : '例如：测试'}/></label>}
+  return <><Modal title={group ? '新建群聊' : editing ? member.id + '的模型设置' : '添加 AI 成员'} close={close}><form onSubmit={submit}>
+    {!editing && <label>{group ? '群聊名称' : '成员名称'}<input name="name" required maxLength={group ? 60 : 30} autoFocus/></label>}
     {!group && !editing && <><label>Agent 类型<select name="provider" value={provider} onChange={e => setProvider(e.target.value)}>
       {agents.map(a => <option key={a.id} value={a.id} disabled={!a.available}>{a.name}{a.available ? '' : '（尚未接入）'}</option>)}
     </select></label><label>职责<textarea name="role" maxLength={500} rows="3"/></label></>}
@@ -119,12 +186,24 @@ function Setup({ type, cwd, close, save, agents = [], member }) {
       <label>思考程度<select key={model} name="effort" defaultValue={model === member?.model ? member.effort || '' : ''}>
         <option value="">CLI 默认</option>{Array.from(new Set([...(selected?.efforts || []), ...(model === member?.model && member.effort ? [member.effort] : [])])).map(e => <option key={e}>{e}</option>)}</select></label>
       <p className="hint">{source}</p></>}
-    {!editing && <label>工作目录<input name="cwd" defaultValue={cwd} required/></label>}
+    {!editing && <div className="directory-field">
+      <input type="hidden" name="cwd" value={directory}/>
+      <button className="directory-trigger" type="button" aria-haspopup="dialog" ref={directoryButton} disabled={busy}
+        onClick={() => setPickingDirectory(true)}>
+        <span>工作目录</span>
+        <span className="directory-value"><Folder size={16}/><code>{directory}</code><ChevronRight size={16}/></span>
+      </button>
+    </div>}
     {group && <><label>每轮最多回复数<input name="limit" type="number" min="1" max="30" defaultValue="6"/></label>
       <p className="hint">新群包含你和群管家，可按需添加 AI 成员。</p></>}
     {error && <p role="alert" className="error">{error}</p>}
     <button className="primary full" disabled={busy}>{group ? '创建群聊' : editing ? '保存模型' : '添加成员'}</button>
-  </form></Modal>;
+  </form></Modal>
+    {pickingDirectory && <DirectoryPicker cwd={directory} close={closeDirectoryPicker} select={path => {
+      setDirectory(path);
+      closeDirectoryPicker();
+    }}/>}
+  </>;
 }
 
 function Manage({ room, member, close, save, remove }) {
@@ -135,7 +214,7 @@ function Manage({ room, member, close, save, remove }) {
     event.preventDefault();
     const deleting = event.nativeEvent.submitter?.value === 'delete';
     const warning = member ? '移除后将保留历史消息和调用日志。' : '删除后本群的消息和调用日志将永久删除。';
-    if (deleting && !window.confirm('确认' + (member ? '移除成员' : '删除群聊') + '「' + item.name + '」？' + warning)) return;
+    if (deleting && !window.confirm('确认' + (member ? '移除成员' : '删除群聊') + '「' + item.id + '」？' + warning)) return;
     const values = Object.fromEntries(new FormData(event.currentTarget));
     if (!values.role?.trim()) delete values.role;
     setBusy(true);
@@ -145,11 +224,12 @@ function Manage({ room, member, close, save, remove }) {
     } catch (e) { setError(e.message); setBusy(false); }
   }
   return <Modal title={member ? '成员资料' : '群聊设置'} close={close}><form onSubmit={submit}>
-    <label>{member ? '成员名称' : '群聊名称'}<input name="name" defaultValue={item.name} maxLength={member ? 30 : 60} required/></label>
+    <label>{member ? '成员名称' : '群聊名称'}<input name="name" defaultValue={item.id} maxLength={member ? 30 : 60} required/></label>
     {member && <label>职责<textarea name="role" defaultValue={member.role} readOnly={member.kind === 'bot'} maxLength={500}/></label>}
-    <dl className="profile-info"><dt>ID</dt><dd>{item.id}</dd>
+    <dl className="profile-info">
       {member && <><dt>成员类型</dt><dd>{member.provider || (member.kind === 'bot' ? '本地脚本' : '真人')}</dd></>}
-      {item.cwd && <><dt>工作目录</dt><dd>{item.cwd}</dd></>}
+      {member?.secondWorkspace && <><dt>第二工作目录</dt><dd>{member.secondWorkspace}</dd></>}
+      {item.cwd && <><dt>主要工作目录</dt><dd>{item.cwd}</dd></>}
       {member?.kind === 'ai' && <><dt>模型 / 思考程度</dt><dd>{member.model || '默认'} / {member.effort || '默认'}</dd>
         <dt>会话 ID</dt><dd>{member.sessionId || '尚未建立'}</dd></>}
     </dl>
@@ -176,7 +256,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
     async function poll() {
       const version = revision.current;
       try {
-        const next = await api('/' + id);
+        const next = await api(roomPath(id));
         if (alive && version === revision.current) setRoom(next);
       } catch (e) { if (alive) setError(e.message); }
       if (alive) timer = setTimeout(poll, 850);
@@ -189,7 +269,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   function mention(member) {
     const start = completion?.start ?? input.current.selectionStart;
     const end = completion?.end ?? input.current.selectionEnd;
-    const token = '@' + member.name + ' ';
+    const token = (member.id === '@all' ? '@all' : '@' + member.id) + ' ';
     setDraft(draft.slice(0,start) + token + draft.slice(end));
     setPanel(''); setCompletion(null);
     requestAnimationFrame(() => { input.current?.focus(); input.current?.setSelectionRange(start + token.length,start + token.length); });
@@ -202,7 +282,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   }
   async function pauseConversation() {
     setBusy(true); setError('');
-    try { updated(await api('/' + id + '/pause', {})); }
+    try { updated(await api(roomPath(id) + '/pause', {})); }
     catch (e) { setError(e.message); } finally { setBusy(false); }
   }
   async function send(retry = false) {
@@ -211,33 +291,30 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
     try {
       const message = {};
       if (!retry) {
-        const text = draft.trim();
-        message.text = text;
-        if (finishReply && !text.includes('@')) message.handoff_to = null;
+        const parsed = parseMentions(draft.trim(), room.members);
+        message.text = parsed.text;
+        if (parsed.wake_who || finishReply) message.wake_who = parsed.wake_who;
       }
-      updated(await api('/' + id + (retry ? '/retry' : '/messages'), message));
+      updated(await api(roomPath(id) + (retry ? '/retry' : '/messages'), message));
       if (!retry) { setDraft(''); setCompletion(null); setFinishReply(false); }
     } catch (e) { setError(e.message); } finally { setBusy(false); }
   }
   if (!room) return <main className="loading">{error || '正在打开群聊…'}</main>;
   const members = [...room.members].sort((a,b) => Number(b.kind === 'bot') - Number(a.kind === 'bot'));
-  const options = completion ? [{id:'@all',name:'all',role:'全体成员'}, ...members].filter(m =>
-    (m.name + ' ' + (m.role || '')).toLowerCase().includes(completion.query.toLowerCase())) : [];
+  const options = completion ? [{id:'@all',role:'全体成员'}, ...members].filter(m =>
+    (m.id + ' ' + (m.role || '')).toLowerCase().includes(completion.query.toLowerCase())) : [];
   const profile = members.find(m => panel === 'profile-' + m.id);
   const running = room.status === 'running';
-  const memberName = target => room.members.find(m => m.id === target)?.name;
   const ai = room.members.filter(m => m.kind === 'ai');
-  const editingMember = ai.find(m => m.id === panel);
-  const memberLabel = m => m.kind === 'human' ? '你 · 真人成员' : m.kind === 'bot' ? '群管家 · 本地脚本' : ({
-    pending: '正在初始化会话…', failed: '入群失败 · 点名可重试', legacy: '首次点名时同步群规'
-  }[m.introStatus] || (agents.find(a => a.id === m.provider)?.name || m.provider) + ' · ' + (m.model || '默认模型'));
-  const pendingTarget = room.members.find(m => m.id === room.target)?.introStatus === 'pending';
+  const editingMember = ai.find(m => 'model-' + m.id === panel);
+  const memberLabel = m => m.kind === 'human' ? '你 · 真人成员' : m.kind === 'bot' ? '群管家 · 本地脚本' :
+    (agents.find(a => a.id === m.provider)?.name || m.provider) + ' · ' + (m.model || '默认模型');
   const roster = <><div className="section-title"><h3>群成员 <small>{room.members.length}</small></h3>
     <button className="icon" disabled={running} onClick={() => setPanel('add')} aria-label="添加成员"><Plus size={17}/></button></div>
-    {members.map((m, i) => <div className="member-row" key={m.id}><button className="member" onClick={() => mention(m)} title={'点名' + m.name}>
-      <Avatar index={i} user={m.kind === 'human'}/><span><strong>{m.name}</strong><small title={m.introError}>{memberLabel(m)}</small></span></button>
-      <button className="model-edit" aria-label={m.name + '的资料'} onClick={() => setPanel('profile-' + m.id)}>资料</button>
-      {m.kind === 'ai' && <button className="model-edit" disabled={running} aria-label={'修改' + m.name + '的模型'} onClick={() => setPanel(m.id)}>模型</button>}</div>)}
+    {members.map((m, i) => <div className="member-row" key={m.id}><button className="member" onClick={() => mention(m)} title={'点名' + m.id}>
+      <Avatar index={i} user={m.kind === 'human'}/><span><strong>{m.id}</strong><small>{memberLabel(m)}</small></span></button>
+      <button className="model-edit" aria-label={m.id + '的资料'} onClick={() => setPanel('profile-' + m.id)}>资料</button>
+      {m.kind === 'ai' && <button className="model-edit" disabled={running} aria-label={'修改' + m.id + '的模型'} onClick={() => setPanel('model-' + m.id)}>模型</button>}</div>)}
     <button className="log-open" onClick={() => setPanel('manage')}>群聊设置</button>
     <div className="room-info"><h3>工作目录</h3><p><Folder size={15}/><code>{room.cwd}</code></p></div></>;
   return <div className="workspace">
@@ -251,23 +328,24 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
         {!room.messages.length && <div className="welcome"><div className="welcome-art" aria-hidden="true">
           <div className="art-lines"/><div className="art-main"><Code2 size={33}/></div><div className="art-review"><Check size={22}/></div>
         </div><h2>{ai.length ? '从一次点名开始' : '群聊已就绪'}</h2><p>{ai.length ? '选择一位成员，发起这个群的第一条任务。' : '可以直接发送消息，也可以添加 AI 成员一起协作。'}</p>
-          <div className="starters">{!ai.length && <button onClick={() => setPanel('add')}><Plus size={15}/>添加首位 AI 成员</button>}{ai.slice(0, 2).map(m => <button key={m.id} onClick={() => mention(m)}><AtSign size={15}/>{m.name}</button>)}</div></div>}
+          <div className="starters">{!ai.length && <button onClick={() => setPanel('add')}><Plus size={15}/>添加首位 AI 成员</button>}{ai.slice(0, 2).map(m => <button key={m.id} onClick={() => mention(m)}><AtSign size={15}/>{m.id}</button>)}</div></div>}
         {room.messages.map(m => m.author === 'system' ? <div className="notice" key={m.seq}>{m.text}</div> :
           <article key={m.seq}><Avatar user={m.author === 'user'} index={room.members.findIndex(x => x.id === m.memberId)}/>
             <div className="entry"><div className="by"><strong>{m.author === 'user' ? '你' : m.author}</strong><time>{new Date(m.at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}</time></div>
-              <div className="body">{m.text}</div>{m.to && <small className="handoff">{recipients(m,memberName)}</small>}<ContextUsage message={m}/>{m.failed && <small className="error">交接失败</small>}</div>
+              <MessageBody message={m} roomId={room.id}/>{m.wake_who && <small className="handoff">{recipients(m)}</small>}<ContextUsage message={m}/>{m.failed && <small className="error">唤醒失败</small>}</div>
           </article>)}
-        {running && <p className="activity">{memberName(room.target)} {room.deliverAt ? '等待投递（3 秒）' : pendingTarget ? '正在准备会话…' : '正在回复…'}</p>}
+        {!ai.length && room.messages.length > 0 && <button onClick={() => setPanel('add')}><Plus size={15}/>添加首位 AI 成员</button>}
+        {running && <p className="activity">{room.target} {room.deliverAt ? '等待投递（3 秒）' : '正在回复…'}</p>}
         <div ref={tail}/>
       </div>
       <div className="compose-area">{error && <p role="alert" className="error">{error}</p>}
-        {room.status === 'waiting' && room.replyTo && <div className="notice"><p role="status">{memberName(room.replyTo)} 点名了你。直接发送即可回复，也可以点名其他成员。</p>
-          <label className="finish-reply"><input type="checkbox" checked={finishReply} onChange={e => setFinishReply(e.target.checked)}/>未指定接手人时，发到群里并结束本轮</label></div>}
+        {room.status === 'waiting' && room.replyTo && <div className="notice"><p role="status">{room.replyTo} 点名了你。直接发送即可回复，也可以点名其他成员。</p>
+          <label className="finish-reply"><input type="checkbox" checked={finishReply} onChange={e => setFinishReply(e.target.checked)}/>未点名时，发到群里并结束本轮</label></div>}
         {running && <button className="resume" disabled={busy || room.pausing} onClick={pauseConversation}>{room.pausing ? '本次回复后暂停' : '暂停对话'}</button>}
         {room.status === 'paused' && room.target && <button className="resume" disabled={busy} onClick={() => send(true)}>继续本轮接力</button>}
         <div className="composer">{completion && <div className="mention-popup" role="listbox" aria-label="点名候选">
           {options.length ? options.map((m,i) => <button role="option" aria-selected={choice === i} key={m.id}
-            onMouseDown={e => e.preventDefault()} onClick={() => mention(m)}>@{m.name} {m.id === '@all' && '· 全体成员'}</button>) : <small>没有匹配的成员</small>}</div>}<textarea ref={input} aria-label="群消息" value={draft} rows="2" maxLength={24000}
+            onMouseDown={e => e.preventDefault()} onClick={() => mention(m)}>{m.id === '@all' ? '@all' : '@' + m.id} {m.id === '@all' && '· 全体成员'}</button>) : <small>没有匹配的成员</small>}</div>}<textarea ref={input} aria-label="群消息" value={draft} rows="2" maxLength={24000}
           onChange={e => { setDraft(e.target.value); detectMention(e.target); }} onClick={e => detectMention(e.target)} onBlur={() => setCompletion(null)} placeholder="输入消息，或 @成员 分配任务…"
           onKeyUp={e => { if (['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) detectMention(e.target); }}
           onKeyDown={e => {
@@ -285,18 +363,18 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
         <div className="keys">Enter 发送 <span>·</span> Shift + Enter 换行</div></div>
     </main><aside className="details">{roster}</aside></div>
     {(profile || panel === 'manage') && <Manage room={room} member={profile} close={() => setPanel('')} save={async values => {
-      const next = await api('/' + id + (profile ? '/members/' + profile.id : ''), values, 'PATCH');
+      const next = await api(roomPath(id) + (profile ? '/members/' + encodeURIComponent(profile.id) : ''), values, 'PATCH');
       updated(next); if (!profile) onRename(next);
     }} remove={async () => {
-      const result = await api('/' + id + (profile ? '/members/' + profile.id : ''), {}, 'DELETE');
+      const result = await api(roomPath(id) + (profile ? '/members/' + encodeURIComponent(profile.id) : ''), {}, 'DELETE');
       if (profile) updated(result); else onDelete(id);
     }}/>}
-    {panel === 'add' && <Setup type="member" agents={agents} cwd={room.cwd} close={() => setPanel('')} save={async values => updated(await api('/' + id + '/members', values))}/>}
+    {panel === 'add' && <Setup type="member" agents={agents} cwd={room.cwd} close={() => setPanel('')} save={async values => updated(await api(roomPath(id) + '/members', values))}/>}
     {editingMember && <Setup type="model" agents={agents} member={editingMember} close={() => setPanel('')} save={async values =>
-      updated(await api('/' + id + '/members/' + editingMember.id + '/model', values))}/>}
+      updated(await api(roomPath(id) + '/members/' + encodeURIComponent(editingMember.id) + '/model', values))}/>}
     {panel === 'log' && <RoomLog room={room} close={() => setPanel('')}/>}
     {panel === 'roster' && <Modal title="群聊信息" close={() => setPanel('')}>{roster}</Modal>}
-    {panel === 'mention' && <Modal title="点名成员" close={() => setPanel('')}>{members.map((m,i) => <button className="member" key={m.id} onClick={() => mention(m)}><Avatar index={i} user={m.kind === 'human'}/><span><strong>{m.name}</strong><small>{m.role}</small></span></button>)}</Modal>}
+    {panel === 'mention' && <Modal title="点名成员" close={() => setPanel('')}>{members.map((m,i) => <button className="member" key={m.id} onClick={() => mention(m)}><Avatar index={i} user={m.kind === 'human'}/><span><strong>{m.id}</strong><small>{m.role}</small></span></button>)}</Modal>}
   </div>;
 }
 
@@ -319,7 +397,7 @@ function App() {
       <button className="new-room" onClick={() => { setNav(false); setModal(true); }}><Plus size={16}/> 新建群聊</button>
       <div className="nav-label">我的群聊 <span>{rooms.length}</span></div><nav>{rooms.map(r => <button key={r.id} className={r.id === id ? 'selected' : ''} onClick={() => select(r.id)}><MessageSquare size={17}/>{r.name}</button>)}</nav>
       <div className="runtime"><SquareTerminal size={19}/><div>本地运行时<small>{agents.filter(a => a.available).map(a => a.name).join(' · ')}</small></div></div></aside>
-    {id ? <Conversation key={id} id={id} agents={agents} onRename={next => setRooms(old => old.map(r => r.id === next.id ? {id:r.id,name:next.name} : r))}
+    {id ? <Conversation key={id} id={id} agents={agents} onRename={next => { setRooms(old => old.map(r => r.id === id ? {id:next.id,name:next.name} : r)); select(next.id); }}
       onDelete={deleted => { const rest = rooms.filter(r => r.id !== deleted); setRooms(rest); select(rest[0]?.id || ''); }} onMenu={() => setNav(true)}/> : <main className="loading">{error || (cwd ? <button className="primary" onClick={() => setModal(true)}>新建群聊</button> : '正在载入工作台…')}</main>}
     {modal && <Setup type="room" cwd={cwd} close={() => setModal(false)} save={async values => {
       const r = await api('', values); setRooms(old => [...old, {id:r.id,name:r.name}]); select(r.id);

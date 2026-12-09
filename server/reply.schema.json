@@ -4,7 +4,8 @@
     "text": {
       "type": "string"
     },
-    "handoff_to": {
+    "wake_who": {
+      "description": "要唤醒的成员名。多人填成员名数组，无需唤醒时填 null。",
       "anyOf": [
         {
           "type": "string"
@@ -23,7 +24,7 @@
   },
   "required": [
     "text",
-    "handoff_to"
+    "wake_who"
   ],
   "additionalProperties": false
 }

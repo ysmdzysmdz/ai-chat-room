@@ -4,8 +4,10 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readGuide } from './steward.js';
 import { Rooms } from './rooms.js';
 import { agentCatalog } from './agents.js';
+import { browseDirectories } from './directories.js';
 
 let port = Number(process.env.PORT || 4317);
 const data = process.env.CHAT_ROOM_DATA || join(homedir(), '.ai-chat-room');
@@ -36,26 +38,36 @@ const server = http.createServer(async (req, res) => {
   const path = new URL(req.url, 'http://' + host).pathname;
   try {
     if (path === '/api/rooms/codex-models' && req.method === 'GET') return json(res, 200, await liveCodexModels());
+    if (path === '/api/rooms/directories' && req.method === 'POST') {
+      return json(res, 200, await browseDirectories((await body(req)).path));
+    }
     if (path === '/api/rooms' && req.method === 'GET') {
       return json(res, 200, { rooms: store.all().map(({id, name}) => ({id, name})), cwd: process.cwd(), defaults: [], agents: agentCatalog() });
     }
     if (path === '/api/rooms' && req.method === 'POST') return json(res, 201, store.create(await body(req)));
-    const profile = path.match(/^\/api\/rooms\/([a-f0-9-]+)\/members\/([\w-]+)$/);
+    const profile = path.match(/^\/api\/rooms\/by-name\/([^/]+)\/members\/([^/]+)$/);
     if (profile && ['PATCH','DELETE'].includes(req.method)) {
       const values = await body(req);
-      return json(res, 200, store.manageMember(profile[1], profile[2], values, req.method === 'DELETE'));
+      return json(res, 200, store.manageMember(decodeURIComponent(profile[1]), decodeURIComponent(profile[2]), values, req.method === 'DELETE'));
     }
-    const modelRoute = path.match(/^\/api\/rooms\/([a-f0-9-]+)\/members\/([a-f0-9-]+)\/model$/);
+    const modelRoute = path.match(/^\/api\/rooms\/by-name\/([^/]+)\/members\/([^/]+)\/model$/);
     if (modelRoute && req.method === 'POST') {
       const input = await body(req);
-      return json(res, 200, store.setModel(modelRoute[1], modelRoute[2], input.model, input.effort));
+      return json(res, 200, store.setModel(decodeURIComponent(modelRoute[1]), decodeURIComponent(modelRoute[2]), input.model, input.effort));
     }
-    const route = path.match(/^\/api\/rooms\/([a-f0-9-]+)(?:\/(messages|members|retry|pause|calls))?$/);
+    const route = path.match(/^\/api\/rooms\/by-name\/([^/]+)(?:\/(messages|members|retry|pause|calls|guides))?$/);
     if (route) {
-      const [, id, action] = route;
+      const id = decodeURIComponent(route[1]);
+      const action = route[2];
       if (!action && req.method === 'PATCH') return json(res, 200, store.rename(id, (await body(req)).name));
       if (!action && req.method === 'DELETE') { await body(req); return json(res, 200, store.deleteRoom(id)); }
       if (req.method === 'GET' && !action) return json(res, 200, store.view(id));
+      if (req.method === 'GET' && action === 'guides') {
+        const file = new URL(req.url, 'http://' + host).searchParams.get('file');
+        const text = readGuide(store.get(id), file);
+        res.writeHead(200, {'Content-Type':'text/plain; charset=utf-8', 'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff'});
+        return res.end(text);
+      }
       if (req.method === 'GET' && action === 'calls') {
         const memberId = new URL(req.url, 'http://' + host).searchParams.get('member');
         return json(res, 200, store.calls(id, memberId));
@@ -85,7 +97,7 @@ export function start(run) {
   server.listen(port, '127.0.0.1', () => {
     port = server.address().port;
     mkdirSync(data, { recursive: true });
-    store = new Rooms(join(data, 'rooms.sqlite'), run);
+    store = new Rooms(join(data, 'named-rooms.sqlite'), run);
     if (!store.db.prepare('PRAGMA user_version').get().user_version) {
       if (!store.all().length) store.create({ name: '项目协作', cwd: process.cwd() });
       store.db.exec('PRAGMA user_version = 1');

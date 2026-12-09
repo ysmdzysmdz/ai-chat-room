@@ -99,6 +99,19 @@ dialog.log-dialog[open]{display:flex;flex-direction:column}
 form select{font:inherit;padding:9px;color:inherit;background:#fbfcfa;border:1px solid #c5d0c7;border-radius:7px}
 form .hint+label{margin-top:14px}
 
+.directory-field{margin:14px 0 15px}
+.directory-trigger{display:flex;flex-direction:column;gap:6px;text-align:left;width:100%;padding:0;font-size:14px;font-weight:600}
+.directory-value,.directory-list button{display:flex;align-items:center;gap:8px;width:100%;text-align:left}
+.directory-value{border:1px solid #c5d0c7;border-radius:7px;padding:9px;background:#fbfcfa}
+.directory-value code,.directory-list button span{flex:1;min-width:0;overflow-wrap:anywhere}
+.directory-trigger:hover .directory-value,.directory-list button:hover:enabled{background:#e9f4ed}
+.directory-dialog{width:min(480px,92vw)}
+.directory-path{background:#f4f7f4;border-radius:7px;padding:8px 10px}
+.directory-nav{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+.directory-nav button,.directory-fallback{border:1px solid var(--line);border-radius:7px;padding:6px 9px;color:var(--green);font-size:14px}
+.directory-list{list-style:none;padding:4px;margin:0;max-height:min(300px,38dvh);overflow:auto;border:1px solid var(--line);border-radius:7px}
+.directory-list button{padding:8px;border-radius:5px;font-size:14px}
+
 .profile-info{font-size:13px;line-height:1.5}.profile-info dt{color:var(--muted);margin-top:8px}.profile-info dd{margin:2px 0;overflow-wrap:anywhere}
 .manage-actions{display:flex;align-items:center;justify-content:space-between;margin-top:18px}.danger{color:#983b38}
 

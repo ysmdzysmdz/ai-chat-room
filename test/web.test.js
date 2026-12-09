@@ -2,23 +2,26 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, expect } from '@playwright/test';
 
 test('create a room, persist a note, add a member and mention them on mobile', async t => {
   const data = await mkdtemp(join(tmpdir(), 'ai-chat-web-'));
+  const roomDirectory = join(data, '群聊 项目');
+  const memberDirectory = join(roomDirectory, '成员 项目');
+  await mkdir(memberDirectory, { recursive: true });
+  await writeFile(join(data, '普通文件.txt'), '');
   const server = spawn(process.execPath, ['--input-type=module', '-e', [
-    "import { start } from './server/main.js';",
+    `import { start } from ${JSON.stringify(new URL('../server/main.js', import.meta.url).href)};`,
     "start(async (member, prompt) => {",
-    "  const init = prompt.startsWith('入群初始化');",
     "  const done = prompt.includes('确认验收');",
-    "  const answer = { text: init ? '已就绪' : done ? '已完成' : '请确认结果', handoff_to: init || done ? null : 'user' };",
+    "  const answer = { text: done ? '已完成' : '请确认结果', wake_who: done ? null : '用户' };",
     "  return { sessionId: member.id, context:{used:800,capacity:10000}, answer: JSON.stringify(answer) };",
     "});"
   ].join('\n')], {
-    env: { ...process.env, PORT: '0', CHAT_ROOM_DATA: data }, windowsHide: true
+    cwd: data, env: { ...process.env, PORT: '0', CHAT_ROOM_DATA: data }, windowsHide: true
   });
   t.after(async () => {
     if (server.exitCode === null) {
@@ -37,9 +40,22 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   page.on('pageerror', e => errors.push(e.message));
   await page.goto(url);
   await page.getByRole('button', { name: '新建群聊' }).click();
-  await page.getByLabel('群聊名称').fill('界面验收');
+  await page.getByLabel('群聊名称').fill('界面验收 #1%');
+  const directoryField = page.getByRole('button', { name: /^工作目录/ });
+  const picker = page.getByRole('dialog', { name: '选择工作目录' });
+  await expect(directoryField).toContainText(data);
+  await directoryField.click();
+  await picker.getByRole('button', { name: '群聊 项目' }).click();
+  await expect(picker.getByRole('button', { name: '成员 项目' })).toBeVisible();
+  await picker.getByRole('button', { name: '上一级' }).click();
+  await expect(picker.getByRole('button', { name: '普通文件.txt' })).toHaveCount(0);
+  await picker.getByRole('button', { name: '群聊 项目' }).click();
+  await expect(picker.getByRole('button', { name: '成员 项目' })).toBeVisible();
+  await picker.getByRole('button', { name: '选择此目录' }).click();
+  await expect(directoryField).toContainText(roomDirectory);
   await page.getByRole('button', { name: '创建群聊' }).click();
-  await expect(page.getByRole('heading', {name:'界面验收'})).toBeVisible();
+  await expect(page.getByRole('heading', {name:'界面验收 #1%'})).toBeVisible();
+  await expect(page.locator('.room-info code')).toHaveText(roomDirectory);
   await expect(page.getByRole('button', {name:'添加首位 AI 成员'})).toBeVisible();
   await expect(page.getByTitle('点名开发')).toHaveCount(0);
   await page.getByLabel('群消息').fill('验收记录');
@@ -49,11 +65,35 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await expect(page.getByText('验收记录', { exact:true })).toBeVisible();
   await page.getByRole('button', { name: '添加成员' }).click();
   await page.getByLabel('成员名称').fill('测试');
+  await expect(directoryField).toContainText(roomDirectory);
+  await directoryField.click();
+  await picker.getByRole('button', { name: '成员 项目' }).click();
+  await expect(picker.getByText('没有子目录')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(directoryField).toBeFocused();
+  await expect(directoryField).toContainText(roomDirectory);
+  await directoryField.click();
+  await picker.getByRole('button', { name: '成员 项目' }).click();
+  await expect(picker.getByText('没有子目录')).toBeVisible();
+  await picker.getByRole('button', { name: '选择此目录' }).click();
+  await expect(directoryField).toContainText(memberDirectory);
   await expect(page.getByLabel('Agent 类型').locator('option[value="claude"]')).toBeDisabled();
   await page.getByLabel('模型', {exact:true}).selectOption('@custom');
   await page.getByLabel('模型 ID').fill('model-before');
   await page.getByLabel('职责').fill('验证边界条件');
   await page.getByRole('dialog').getByRole('button', { name: '添加成员' }).click();
+  const welcome = page.locator('article').filter({hasText:'欢迎新成员「测试」'});
+  await expect(welcome.locator('.by strong')).toHaveText('群管家');
+  const [doc] = await Promise.all([page.waitForEvent('popup'), welcome.getByRole('link', {name:'《群成员资料.md》'}).click()]);
+  await expect(doc.locator('body')).toContainText('测试（AI）：验证边界条件');
+  await doc.close();
+  await page.getByRole('button', { name: '测试的资料' }).click();
+  const profile = page.getByRole('dialog', { name: '成员资料' });
+  await expect(profile.getByText(memberDirectory, { exact: true })).toBeVisible();
+  const secondary = join(data, '界面验收 #1%', '测试');
+  await expect(profile.getByText(secondary, {exact:true})).toBeVisible();
+  await writeFile(join(secondary, 'SECOND-AGENTS.md'), '仅测试成员可见的工作约定');
+  await profile.getByRole('button', { name: '关闭' }).click();
   await page.setViewportSize({ width:390, height:844 });
   await page.getByRole('button', { name: '查看群成员' }).click();
   await page.getByRole('button', {name:'修改测试的模型'}).click();
@@ -70,7 +110,15 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await page.getByLabel('群消息').pressSequentially('@all');
   await expect(page.getByRole('option', {name:/@all/})).toBeVisible();
   await page.getByLabel('群消息').fill('@测试 请核对');
+  const sending = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/messages'));
   await page.getByRole('button', { name: '发送', exact:true }).click();
+  await page.getByRole('button', {name:'暂停对话'}).click();
+  await page.getByRole('button', {name:'继续本轮接力'}).click();
+  const sent = (await sending).postDataJSON();
+  assert.equal(sent.text, '请核对');
+  assert.equal(sent.wake_who, '测试');
+  await expect(page.locator('article').filter({hasText:'请核对'}).locator('.body')).toHaveText('请核对');
+  await expect(page.locator('article').filter({hasText:'请核对'}).locator('.handoff')).toHaveText('@测试');
   await expect(page.getByRole('status')).toContainText('测试 点名了你', {timeout:10000});
   await page.reload();
   await expect(page.getByRole('status')).toContainText('测试 点名了你');
@@ -85,6 +133,10 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await expect(log.getByText('验收记录', {exact:true})).toBeVisible();
   await expect(log.getByText('已完成', {exact:true})).toBeVisible();
   await log.getByLabel('日志视图').selectOption({label:'测试 · 成员上下文'});
+  const firstReply = log.locator('summary').filter({hasText:'群聊回复'}).first();
+  await firstReply.click();
+  await expect(log.locator('details[open] pre').first()).toContainText('仅测试成员可见的工作约定');
+  await firstReply.click();
   await log.locator('summary').filter({hasText:'群聊回复'}).last().click();
   await expect(log.locator('details[open] pre').first()).toContainText('确认验收');
   await expect(log.locator('details[open] pre').last()).toContainText('已完成');
@@ -95,10 +147,8 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await expect(page.getByRole('heading', {name:'项目协作'})).toBeVisible();
   await page.getByLabel('群消息').fill('@群管家 成员名单');
   await page.getByRole('button', {name:'发送', exact:true}).click();
-  await expect(page.getByRole('button', {name:'暂停对话'})).toBeVisible();
-  await page.getByRole('button', {name:'暂停对话'}).click();
-  await page.getByRole('button', {name:'继续本轮接力'}).click();
-  await expect(page.locator('.body').filter({hasText:'成员名单：'})).toContainText('room-steward', {timeout:8000});
+  await expect(page.locator('article').last().locator('.body')).toHaveText('成员名单');
+  await expect(page.locator('article')).toHaveCount(2);
   await expect(page.getByRole('button', {name:'暂停对话'})).toHaveCount(0);
   await page.getByRole('button', {name:'查看群成员'}).click();
   await expect(page.getByRole('dialog').locator('.member').first()).toHaveAttribute('title','点名群管家');
@@ -110,6 +160,6 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await page.getByRole('dialog').getByRole('button', {name:'群聊设置'}).click();
   page.once('dialog', d => d.accept());
   await page.getByRole('button', {name:'删除群聊'}).click();
-  await expect(page.getByRole('heading', {name:'界面验收'})).toBeVisible();
+  await expect(page.getByRole('heading', {name:'界面验收 #1%'})).toBeVisible();
   assert.deepEqual(errors, []);
 });

@@ -93,6 +93,7 @@ export async function sessionContext(sessionId, since, home = process.env.CODEX_
 export function runCodex(member, prompt, { correction = false } = {}) {
   const [command, ...args] = executable();
   args.push('exec', '--sandbox', 'workspace-write');
+  if (member.secondWorkspace) args.push('--add-dir', member.secondWorkspace);
   if (member.sessionId) args.push('resume');
   if (member.effort) args.push('-c', 'model_reasoning_effort=' + JSON.stringify(member.effort));
   if (member.model) args.push('--model', member.model);
