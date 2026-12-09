@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 export const guideFile = '群指南.md';
 export const rosterFile = '群成员资料.md';
 export const steward = room => room.members.find(m => m.kind === 'bot');
-export const stewardRole = '维护群指南和群成员资料，欢迎新成员。';
+export const stewardRole = '维护群指南和群成员资料，欢迎新成员，公告群名变更以及成员移除、改名和职责变更。';
 const retiredQueryTip = '也可唤醒下方群资料中列出的群管家，正文填“群资料”或“成员名单”。管家会公开答复并唤醒提问者。';
 
 const guide = [

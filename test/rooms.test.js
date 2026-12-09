@@ -51,7 +51,14 @@ test('steward Markdown files follow group and member edits without waking member
   assert.ok(!updated.includes(retired));
   assert.match(updated, /群名：开发群/);
   assert.doesNotMatch(updated, /每轮最多回复：|群管家：/);
-  assert.equal(store.get('开发群').messages.length, before);
+  const notices = store.get('开发群').messages.slice(before);
+  assert.deepEqual(notices.map(m => m.author), ['群管家', '群管家', '管家', '管家']);
+  assert.match(notices[0].text, /荣荣.*改名.*静静.*职责.*复核/);
+  assert.match(notices[1].text, /静静.*移出/);
+  assert.match(notices[2].text, /群管家.*改名.*「管家」/);
+  assert.equal(notices[3].text, '群名已由「项目协作」改为「开发群」。');
+  assert.deepEqual(store.rename('开发群', '开发群').messages.slice(before), notices);
+  assert.ok(notices.every(m => m.memberId === m.author && m.wake_who === null));
   assert.equal(calls.length, 1);
 });
 
@@ -281,7 +288,7 @@ test('the steward welcomes a new member publicly without waking anyone', async t
   const added = store.addMember(room.id, {name:'文档', role:'维护使用手册'});
   const welcome = added.messages.at(-1);
   assert.equal(welcome.memberId, '群管家');
-  assert.match(welcome.text, /文档.*群指南.md.*群成员资料.md/);
+  assert.match(welcome.text, /文档.*职责：维护使用手册.*群指南.md.*群成员资料.md/);
   assert.equal(welcome.wake_who, null);
   assert.equal(added.status, 'idle');
   assert.equal(calls.length, 0);
@@ -322,13 +329,33 @@ test('direct human and AI mentions of the steward do not produce replies or wake
   const direct = await post('@管家 成员名单');
   assert.equal(direct.status, 'idle');
   assert.equal(direct.messages.at(-1).memberId, '用户');
-  assert.equal(direct.messages.length, 2);
+  assert.equal(direct.messages.length, 3);
   assert.equal(calls.length, 0);
   const fromAI = await post('@开发 请查询');
   assert.equal(fromAI.status, 'idle');
-  assert.equal(fromAI.messages.length, 4);
+  assert.equal(fromAI.messages.length, 5);
   assert.equal(fromAI.messages.at(-1).memberId, '开发');
   assert.equal(calls.length, 1);
+});
+test('a returning member reads profile and removal announcements on the next wake', async t => {
+  const {room, store, calls, post} = setup(t, [reply('收到'), reply('已读')]);
+  const before = await post('@开发 开始');
+  const edit = role => store.manageMember(room.id, '评审', {name:'评审', role});
+  edit('检查文档');
+  edit(' 检查文档 ');
+  edit('');
+  store.manageMember(room.id, '评审', {name:'复核'});
+  const removed = store.manageMember(room.id, '复核', {}, true);
+  const notices = removed.messages.slice(before.messages.length);
+  assert.equal(notices.length, 4);
+  assert.match(notices[0].text, /评审.*职责.*检查文档/);
+  assert.match(notices[1].text, /评审.*职责.*清空/);
+  assert.match(notices[2].text, /评审.*改名.*复核/);
+  assert.match(notices[3].text, /复核.*移出/);
+  assert.equal(calls.length, 1);
+  await post('@开发 继续');
+  const unread = JSON.parse(calls[1].prompt.split('如下：\n')[1]);
+  assert.deepEqual(unread.slice(0, -1), notices);
 });
 test('profile and room edits preserve history and removal clears pending handoffs', async t => {
   const {room, store, calls, post} = setup(t, [reply('需要确认', '用户'), reply('请决定', '用户')]);
@@ -338,6 +365,8 @@ test('profile and room edits preserve history and removal clears pending handoff
   assert.throws(() => store.manageMember(room.id, dev.id, {name:'群管家',role:'验证'}));
   store.manageMember(room.id, dev.id, {name:'验证员',role:'验证变更'});
   const next = await post('继续');
+  const unread = JSON.parse(calls[1].prompt.split('如下：\n')[1]);
+  assert.equal(unread[0].text, '群名已由「测试」改为「新群名」。');
   assert.match(calls[1].prompt, /新群名.*验证员.*验证变更/s);
   assert.equal(next.messages[1].wake_who, '开发');
   assert.equal(next.messages[2].author, '开发');

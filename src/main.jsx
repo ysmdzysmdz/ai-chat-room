@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { parseMentions } from '../shared/mentions.js';
+import {defaultSandbox, sandboxModes} from '../shared/permissions.js';
 import { AtSign, Check, ChevronRight, Code2, Folder, Hash, Layers2, Menu, MessageSquare, MessagesSquare, Plus, ScanLine, Send, SquareTerminal, UserRound, UsersRound, X } from 'lucide-react';
 import './style.css';
 
@@ -138,7 +139,13 @@ function DirectoryPicker({ cwd, close, select }) {
   </Modal>;
 }
 
-function Setup({ type, cwd, close, save, agents = [], member }) {
+function PermissionSelect({label, name, value = defaultSandbox}) {
+  return <label>{label}<select name={name} defaultValue={value}>
+    {Object.entries(sandboxModes).map(([mode, title]) => <option key={mode} value={mode}>{title}（{mode}）</option>)}
+  </select></label>;
+}
+
+function Setup({ type, cwd, close, save, agents = [], member, defaultPermission }) {
   const group = type === 'room';
   const editing = type === 'model';
   const [provider, setProvider] = useState(member?.provider || 'codex');
@@ -179,6 +186,7 @@ function Setup({ type, cwd, close, save, agents = [], member }) {
     {!group && !editing && <><label>Agent 类型<select name="provider" value={provider} onChange={e => setProvider(e.target.value)}>
       {agents.map(a => <option key={a.id} value={a.id} disabled={!a.available}>{a.name}{a.available ? '' : '（尚未接入）'}</option>)}
     </select></label><label>职责<textarea name="role" maxLength={500} rows="3"/></label></>}
+    {!group && !editing && <PermissionSelect label="成员权限" name="permission" value={defaultPermission}/>}
     {!group && <><label>模型<select aria-label="模型" name="model" value={model} onChange={e => setModel(e.target.value)}>
       <option value="">CLI 默认模型</option>{model && model !== '@custom' && !selected && <option>{model}</option>}
       {models.map(m => <option key={m.id}>{m.id}</option>)}<option value="@custom">手动输入…</option></select></label>
@@ -206,6 +214,56 @@ function Setup({ type, cwd, close, save, agents = [], member }) {
   </>;
 }
 
+function RuntimeReport({room, close}) {
+  const members = room.members.filter(m => m.kind === 'ai');
+  const [member, select] = useState(members[0]?.id || '');
+  const [report, setReport] = useState(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function check(live) {
+    setBusy(true); setReport(null); setError('');
+    try { setReport(await api(roomPath(room.id) + '/report', {member, live})); }
+    catch (e) { setError(e.message); }
+    finally { setBusy(false); }
+  }
+  return <Modal title="系统运行报告" close={close} className="runtime-report">
+    {members.length ? <>
+      <label>测试成员<select value={member} disabled={busy} onChange={e => {select(e.target.value); setReport(null); setError('');}}>
+        {members.map(m => <option key={m.id} value={m.id}>{m.id} · {m.provider || 'codex'}</option>)}
+      </select></label>
+      <p>快速检查验证 CLI 并查看最近调用。真实测试在独立会话中调用模型两轮，检查 Shell、目录读写、上下文和消息投递。</p>
+      <div className="manage-actions"><button disabled={busy} onClick={() => check(false)}>快速检查</button>
+        <button className="primary" disabled={busy} onClick={() => check(true)}>真实会话测试</button></div>
+    </> : <p>请先在本群添加一位 AI 成员。</p>}
+    {busy && <p role="status">正在检查…</p>}
+    {error && <p role="alert">{error}</p>}
+    {report && <section aria-live="polite"><p>{new Date(report.at).toLocaleString()}</p>
+      {report.checks.map(check => <section key={check.name}><strong>{check.name} · {check.status}</strong><pre>{check.detail}</pre></section>)}
+    </section>}
+  </Modal>;
+}
+
+function RoomSettings({room, close, save, openReport}) {
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function submit(event) {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(event.currentTarget));
+    setBusy(true);
+    try { await save(values); close(); }
+    catch (e) { setError(e.message); setBusy(false); }
+  }
+  return <Modal title="群聊设置" close={close}>
+    <button type="button" onClick={openReport}>系统运行报告</button>
+    <form onSubmit={submit}>
+      <PermissionSelect label="成员默认权限" name="defaultPermission" value={room.defaultPermission}/>
+      <p className="hint">添加新成员时预选此权限，可为每位新成员单独选择。</p>
+      {error && <p role="alert">{error}</p>}
+      <button className="primary" disabled={busy || room.status === 'running'}>保存设置</button>
+    </form>
+  </Modal>;
+}
+
 function Manage({ room, member, close, save, remove }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -223,7 +281,7 @@ function Manage({ room, member, close, save, remove }) {
       close();
     } catch (e) { setError(e.message); setBusy(false); }
   }
-  return <Modal title={member ? '成员资料' : '群聊设置'} close={close}><form onSubmit={submit}>
+  return <Modal title={member ? '成员资料' : '群聊资料'} close={close}><form onSubmit={submit}>
     <label>{member ? '成员名称' : '群聊名称'}<input name="name" defaultValue={item.id} maxLength={member ? 30 : 60} required/></label>
     {member && <label>职责<textarea name="role" defaultValue={member.role} readOnly={member.kind === 'bot'} maxLength={500}/></label>}
     <dl className="profile-info">
@@ -231,6 +289,7 @@ function Manage({ room, member, close, save, remove }) {
       {member?.secondWorkspace && <><dt>第二工作目录</dt><dd>{member.secondWorkspace}</dd></>}
       {item.cwd && <><dt>主要工作目录</dt><dd>{item.cwd}</dd></>}
       {member?.kind === 'ai' && <><dt>模型 / 思考程度</dt><dd>{member.model || '默认'} / {member.effort || '默认'}</dd>
+        <dt>成员权限</dt><dd>{sandboxModes[member.permission ?? defaultSandbox]}</dd>
         <dt>会话 ID</dt><dd>{member.sessionId || '尚未建立'}</dd></>}
     </dl>
     {error && <p role="alert" className="error">{error}</p>}
@@ -315,7 +374,8 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
       <Avatar index={i} user={m.kind === 'human'}/><span><strong>{m.id}</strong><small>{memberLabel(m)}</small></span></button>
       <button className="model-edit" aria-label={m.id + '的资料'} onClick={() => setPanel('profile-' + m.id)}>资料</button>
       {m.kind === 'ai' && <button className="model-edit" disabled={running} aria-label={'修改' + m.id + '的模型'} onClick={() => setPanel('model-' + m.id)}>模型</button>}</div>)}
-    <button className="log-open" onClick={() => setPanel('manage')}>群聊设置</button>
+    <div className="room-buttons"><button className="log-open" onClick={() => setPanel('manage')}>群聊资料</button>
+      <button className="log-open" onClick={() => setPanel('settings')}>群聊设置</button></div>
     <div className="room-info"><h3>工作目录</h3><p><Folder size={15}/><code>{room.cwd}</code></p></div></>;
   return <div className="workspace">
     <header><div className="crumb"><button className="icon mobile-nav" aria-label="选择群聊" onClick={onMenu}><Menu size={20}/></button><Layers2 size={17}/> 工作台 <ChevronRight size={14}/> <b>{room.name}</b></div>
@@ -362,6 +422,9 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
             <button className="primary" onClick={() => send()} disabled={busy || running || !draft.trim()}><Send size={15}/>发送</button></div></div>
         <div className="keys">Enter 发送 <span>·</span> Shift + Enter 换行</div></div>
     </main><aside className="details">{roster}</aside></div>
+    {panel === 'report' && <RuntimeReport room={room} close={() => setPanel('settings')}/>}
+    {panel === 'settings' && <RoomSettings room={room} openReport={() => setPanel('report')} close={() => setPanel('')}
+      save={async values => updated(await api(roomPath(id) + '/settings', values, 'PATCH'))}/>}
     {(profile || panel === 'manage') && <Manage room={room} member={profile} close={() => setPanel('')} save={async values => {
       const next = await api(roomPath(id) + (profile ? '/members/' + encodeURIComponent(profile.id) : ''), values, 'PATCH');
       updated(next); if (!profile) onRename(next);
@@ -369,7 +432,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
       const result = await api(roomPath(id) + (profile ? '/members/' + encodeURIComponent(profile.id) : ''), {}, 'DELETE');
       if (profile) updated(result); else onDelete(id);
     }}/>}
-    {panel === 'add' && <Setup type="member" agents={agents} cwd={room.cwd} close={() => setPanel('')} save={async values => updated(await api(roomPath(id) + '/members', values))}/>}
+    {panel === 'add' && <Setup type="member" agents={agents} cwd={room.cwd} defaultPermission={room.defaultPermission} close={() => setPanel('')} save={async values => updated(await api(roomPath(id) + '/members', values))}/>}
     {editingMember && <Setup type="model" agents={agents} member={editingMember} close={() => setPanel('')} save={async values =>
       updated(await api(roomPath(id) + '/members/' + encodeURIComponent(editingMember.id) + '/model', values))}/>}
     {panel === 'log' && <RoomLog room={room} close={() => setPanel('')}/>}

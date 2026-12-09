@@ -6,6 +6,7 @@ import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readGuide } from './steward.js';
 import { Rooms } from './rooms.js';
+import { runtimeReport } from './report.js';
 import { agentCatalog } from './agents.js';
 import { browseDirectories } from './directories.js';
 
@@ -55,10 +56,11 @@ const server = http.createServer(async (req, res) => {
       const input = await body(req);
       return json(res, 200, store.setModel(decodeURIComponent(modelRoute[1]), decodeURIComponent(modelRoute[2]), input.model, input.effort));
     }
-    const route = path.match(/^\/api\/rooms\/by-name\/([^/]+)(?:\/(messages|members|retry|pause|calls|guides))?$/);
+    const route = path.match(/^\/api\/rooms\/by-name\/([^/]+)(?:\/(messages|members|retry|pause|calls|guides|report|settings))?$/);
     if (route) {
       const id = decodeURIComponent(route[1]);
       const action = route[2];
+      if (action === 'settings' && req.method === 'PATCH') return json(res, 200, store.setDefaultPermission(id, (await body(req)).defaultPermission));
       if (!action && req.method === 'PATCH') return json(res, 200, store.rename(id, (await body(req)).name));
       if (!action && req.method === 'DELETE') { await body(req); return json(res, 200, store.deleteRoom(id)); }
       if (req.method === 'GET' && !action) return json(res, 200, store.view(id));
@@ -74,6 +76,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (req.method === 'POST') {
         const input = await body(req);
+        if (action === 'report') return json(res, 200, await runtimeReport(store, id, input.member, input.live === true));
         if (action === 'messages') return json(res, 202, store.post(id, input));
         if (action === 'members') return json(res, 201, store.addMember(id, input));
         if (action === 'pause') return json(res, 200, store.manualPause(id));

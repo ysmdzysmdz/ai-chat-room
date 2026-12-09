@@ -118,3 +118,8 @@ form .hint+label{margin-top:14px}
 .composer{position:relative}.mention-popup{position:absolute;bottom:100%;left:0;width:min(320px,100%);max-height:210px;overflow:auto;background:white;border:1px solid var(--line);border-radius:10px;box-shadow:0 6px 24px #17332b24;padding:5px;z-index:2}
 .mention-popup button{display:block;width:100%;text-align:left;padding:7px 10px;overflow-wrap:anywhere}.mention-popup [aria-selected=true]{background:#e9f4ed}
 .context-usage{display:block;color:var(--muted);font:12px/1.6 Consolas,monospace;margin-top:5px}
+
+.runtime-report { max-height: 85vh; overflow: auto; }
+.runtime-report pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85rem; }
+.runtime-report section > section { padding-block: .6rem; border-top: 1px solid #ddd; }
+.room-buttons { display: flex; flex-wrap: wrap; gap: 8px; } .room-buttons .log-open { margin-left: 0; }

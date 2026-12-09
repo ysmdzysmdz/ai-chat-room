@@ -1,0 +1,95 @@
+import {randomUUID, createHash} from 'node:crypto';
+import {lstat, readFile, unlink} from 'node:fs/promises';
+import {join} from 'node:path';
+import {Rooms} from './rooms.js';
+import {runAgent} from './agents.js';
+import {sandboxMode} from '../shared/permissions.js';
+import {codexInstallation} from './codex.js';
+import {guideFile, rosterFile, steward} from './steward.js';
+
+export async function runtimeReport(store, roomId, memberId, live) {
+  const room = store.get(roomId);
+  const member = room.members.find(m => m.id === memberId && m.kind === 'ai');
+  if (!member) throw new Error('请选择群内 AI 成员');
+  const checks = [];
+  const add = (name, status, detail) => checks.push({name, status, detail});
+  const report = {at:new Date().toISOString(), checks};
+  const cli = await codexInstallation();
+  add('CLI 启动', cli.error ? '失败' : '通过', [cli.command, cli.error || cli.version].filter(Boolean).join('\n'));
+  add('Shell 搜索路径', '配置', cli.shell || '继承服务的 PATH');
+  add('成员运行环境', '配置', [member.provider || 'codex', member.model || '默认模型', sandboxMode(member.permission), member.cwd, member.secondWorkspace].filter(Boolean).join('\n'));
+  const last = store.calls(roomId, memberId).at(-1);
+  add('最近成员调用', last ? '记录' : '无记录', last ? [last.started, last.status, last.error].filter(Boolean).join('\n') : '尚未调用');
+  if (!live || cli.error) return report;
+
+  const token = randomUUID();
+  const notice = randomUUID();
+  const dir = steward(room).secondWorkspace;
+  const files = dir ? [guideFile, rosterFile].map(file => join(dir, file)) : [];
+  const directories = [member.cwd, member.secondWorkspace].filter(Boolean);
+  const probes = directories.map((dir, i) => join(dir, '.runtime-' + token + '-' + i));
+  const windows = process.platform === 'win32';
+  const instructions = [
+    '这是系统诊断。记住会话标记 ' + token + '。请实际使用 exec_command 的默认 shell，不传 shell 参数。',
+    windows ? '用 [Environment]::ProcessPath 和 $PSVersionTable.PSVersion.ToString() 获取 shell 的路径、版本。' : '查询当前 shell 进程的可执行路径与版本。',
+    '分别读取这些文件并计算 SHA256，按顺序返回哈希或真实错误：' + JSON.stringify(files),
+    '对以下每个文件分别调用工具，在默认权限下独占新建文件，以 UTF-8 写入会话标记并读回。Windows 可用 New-Item -ItemType File -Value 写入（不加 -Force），Get-Content -LiteralPath -Raw 读回。保留文件给报告服务核验和清理。writes 按顺序返回实际读回的标记或该次工具的原始错误：' + JSON.stringify(probes),
+    '群聊 JSON 的 wake_who 填 null。text 填一段 JSON 字符串，字段为 shell、version、hashes（数组）、writes（数组）。'
+  ].join('\n');
+  // Exercise the regular delivery and prompt cursor against an isolated room record.
+  const isolated = new Rooms(':memory:', runAgent, 0);
+  try {
+    isolated.save({id:room.id, name:room.name, cwd:room.cwd, members:[
+      {...member, sessionId:null, cursor:0}, ...room.members.filter(m => m.kind !== 'ai')
+    ], messages:[], limit:1, status:'idle', target:null, count:0});
+    async function wake(text) {
+      isolated.post(roomId, {text, wake_who:memberId});
+      await isolated.jobs.get(roomId);
+      const call = isolated.calls(roomId, memberId).at(-1);
+      const msg = isolated.get(roomId).messages.at(-1);
+      if (call?.status !== 'completed' || msg.memberId !== memberId) throw new Error(call?.error || msg.text);
+      return {call, msg};
+    }
+    const first = await wake(instructions);
+    add('模型调用与群聊回复', '通过', first.call.outputSession);
+    let result = {};
+    try { result = JSON.parse(first.msg.text) || {}; } catch {
+      add('诊断回报格式', '未验证', first.msg.text);
+    }
+    const shellOk = typeof result.shell === 'string' && (windows ? /[\\/]pwsh\.exe$/i.test(result.shell) && /^7\./.test(result.version) : result.shell.startsWith('/'));
+    add('实际 Shell（Agent 回报）', shellOk ? '通过' : result.shell ? '失败' : '未验证', [result.shell, result.version].filter(Boolean).join('\n') || first.msg.text);
+    for (const [i, file] of files.entries()) {
+      const expected = createHash('sha256').update(await readFile(file)).digest('hex');
+      const got = String(result.hashes?.[i] || '未返回');
+      add('读取' + [guideFile, rosterFile][i], got.toLowerCase() === expected ? '通过' : got === '未返回' ? '未验证' : '失败', file + '\n' + got);
+    }
+    for (const [i, path] of directories.entries()) {
+      const got = String(result.writes?.[i] || '未返回');
+      const blocked = /approval request failed|requires approval|审批|需要批准/i.test(got);
+      const written = await readFile(probes[i], 'utf8').catch(() => '');
+      const passed = got.trim() === token && written.trim() === token;
+      let detail = got;
+      if (passed) detail = '已核对写入内容与读回标记';
+      else if (blocked) detail = '审批未完成，无法判定目录权限。\n' + got;
+      else if (got.trim() === token) detail = 'Agent 返回了标记，但服务端未能读取到匹配内容';
+      add(i ? '第二目录读写' : '项目目录读写', passed ? '通过' : blocked || got === '未返回' ? '未验证' : '失败', path + '\n' + detail);
+    }
+    const context = first.msg.context;
+    add('本次上下文用量', context ? '通过' : '未提供', context ? context.used + ' / ' + context.capacity + ' tokens' : '会话日志未返回本轮用量');
+    isolated.post(roomId, {text:'诊断通知 ' + notice, wake_who:null});
+    const second = await wake('请在 text 中返回上一轮的会话标记和刚收到的诊断通知编号。wake_who 填 null。');
+    add('会话续接', second.call.outputSession === first.call.outputSession && second.msg.text.includes(token) ? '通过' : '失败', second.call.outputSession);
+    add('增量投递', second.call.prompt.includes(notice) && !second.call.prompt.includes(token) && second.msg.text.includes(notice) ? '通过' : '失败', second.msg.text);
+  } catch (error) { add('真实会话测试', '失败', error.message); }
+  finally {
+    isolated.db.close();
+    for (const path of probes) {
+      try {
+        if ((await lstat(path)).isFile() && (await readFile(path, 'utf8')).trim() === token) await unlink(path);
+      } catch (error) {
+        if (error.code !== 'ENOENT') add('临时文件清理 ' + path, '失败', error.message);
+      }
+    }
+  }
+  return report;
+}

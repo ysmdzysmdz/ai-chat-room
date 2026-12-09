@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
+import {defaultSandbox, sandboxMode} from '../shared/permissions.js';
 import { mkdtempSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { uniqueName, createDirectories, moveDirectory, secondInstructions } from './workspaces.js';
@@ -7,11 +8,15 @@ import { agentRunner, runAgent } from './agents.js';
 import { parseMentions } from '../shared/mentions.js';
 import { guideFile, rosterFile, saveWithGuides, steward, stewardRole } from './steward.js';
 
-function welcome(room, names) {
+function announce(room, text, kind = 'member-change') {
   const sender = steward(room).id;
-  append(room, sender, '欢迎新成员' + names.map(id => '「' + id + '」').join('、') + '！请先查看我的《' + guideFile +
+  append(room, sender, text, {memberId:sender, wake_who:null, kind});
+}
+function welcome(room, members) {
+  const introductions = members.map(({id, role}) => '「' + id + '」' + (role ? '（职责：' + role + '）' : ''));
+  announce(room, '欢迎新成员' + introductions.join('、') + '！请先查看我的《' + guideFile +
     '》，了解怎么在群内发言；再查看《' + rosterFile + '》，认识群里的成员。',
-    {memberId:sender, wake_who:null, kind:'welcome'});
+    'welcome');
 }
 function roster(room) {
   return JSON.stringify([...room.members].sort((a,b) => Number(b.kind === 'bot') - Number(a.kind === 'bot')).map(({ id, kind, role }) => ({ id, kind, role })));
@@ -35,12 +40,13 @@ function modelId(value) {
     throw new Error('请输入有效的模型 ID，或留空使用默认模型');
   return value.trim();
 }
-function newMember(input, cwd, members) {
+function newMember(input, cwd, members, defaultPermission = defaultSandbox) {
   const provider = input.provider ?? 'codex';
   agentRunner(provider);
   const name = uniqueName(input.name, members.map(m => m.id), true);
   return { id: name, kind: 'ai', role: optionalRole(input.role), cwd: directory(input.cwd || cwd),
-    provider, effort: modelId(input.effort ?? ''), model: modelId(input.model ?? ''), sessionId: null, cursor: 0 };
+    provider, permission:sandboxMode(input.permission === undefined ? defaultPermission : input.permission),
+    effort: modelId(input.effort ?? ''), model: modelId(input.model ?? ''), sessionId: null, cursor: 0 };
 }
 function append(room, author, text, extra = {}) {
   room.messages.push({ seq: room.messages.length + 1, at: new Date().toISOString(), author, text, ...extra });
@@ -162,7 +168,7 @@ export class Rooms {
     if (!Number.isInteger(limit) || limit < 1 || limit > 30) throw new Error('每轮回复上限应为 1–30');
     if (!Array.isArray(members)) throw new Error('成员列表格式错误');
     name = uniqueName(name, this.all().map(r => r.name));
-    const room = { id: name, name, cwd: directory(cwd),
+    const room = { id: name, name, cwd: directory(cwd), defaultPermission:defaultSandbox,
       members: [], messages: [], limit, status: 'idle', target: null, count: 0 };
     const defaults = [{id:'用户', kind:'human'}, {id:'群管家', kind:'bot', role:stewardRole}];
     for (const input of members) room.members.push(newMember(input, room.cwd, [...defaults, ...room.members]));
@@ -176,17 +182,17 @@ export class Rooms {
         paths.push(m.secondWorkspace);
       }
     }
-    if (members.length) welcome(room, room.members.filter(m => m.kind === 'ai').map(m => m.id));
+    if (members.length) welcome(room, room.members.filter(m => m.kind === 'ai'));
     createDirectories(paths, () => saveWithGuides(room, () => this.db.prepare('INSERT INTO rooms VALUES (?, ?)').run(name, JSON.stringify(room))));
     return room;
   }
   addMember(id, input) {
     const room = this.get(id);
     if (room.status === 'running') throw new Error('请等待当前回复完成');
-    const member = newMember(input, room.cwd, room.members);
+    const member = newMember(input, room.cwd, room.members, room.defaultPermission);
     if (this.cache) member.secondWorkspace = join(this.cache, room.name, member.id);
     room.members.push(member);
-    welcome(room, [member.id]);
+    welcome(room, [member]);
     createDirectories(this.cache ? [member.secondWorkspace] : [], () => saveWithGuides(room, () => this.save(room)));
     return room;
   }
@@ -195,10 +201,17 @@ export class Rooms {
     if (room.status === 'running') throw new Error('请等待本轮回复完成');
     return room;
   }
+  setDefaultPermission(id, permission) {
+    const room = this.manageable(id);
+    if (permission === undefined) throw new Error('请选择成员默认权限');
+    room.defaultPermission = sandboxMode(permission);
+    return this.save(room);
+  }
   rename(id, name) {
     const room = this.manageable(id);
     name = uniqueName(name, this.all().filter(r => r.id !== id).map(r => r.name));
     if (id === name) return room;
+    announce(room, '群名已由「' + room.name + '」改为「' + name + '」。', 'room-rename');
     room.id = room.name = name;
     for (const m of room.members) {
       if (this.cache) m.secondWorkspace = join(this.cache, name, m.id);
@@ -233,6 +246,7 @@ export class Rooms {
       member.secondWorkspace = newPath;
       former.push(member);
       room.members = room.members.filter(m => m !== member);
+      announce(room, '成员「' + memberId + '」已被移出群聊。');
       room.queue = room.queue?.filter(item => item.id !== memberId);
       if (room.target === memberId || room.replyTo === memberId) {
         this.advance(room);
@@ -241,8 +255,13 @@ export class Rooms {
       }
     } else {
       const name = uniqueName(values.name, room.members.filter(m => m !== member).map(m => m.id), true);
+      const oldRole = member.role;
       if (member.kind !== 'bot') member.role = optionalRole(values.role);
       logId = member.id = name;
+      const changes = [];
+      if (name !== memberId) changes.push('成员「' + memberId + '」已改名为「' + name + '」。');
+      if (member.role !== oldRole) changes.push('「' + name + '」的职责已' + (member.role ? '更新为「' + member.role + '」。' : '清空。'));
+      if (changes.length) announce(room, changes.join(''));
       newPath = this.cache && join(this.cache, id, name);
       if (newPath) member.secondWorkspace = newPath;
       if (room.target === memberId) room.target = name;

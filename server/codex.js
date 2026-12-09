@@ -1,9 +1,11 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { existsSync, readFileSync } from 'node:fs';
 import { glob, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import {sandboxMode} from '../shared/permissions.js';
 import { fileURLToPath } from 'node:url';
 
 export function codexModels() {
@@ -17,7 +19,7 @@ export function codexModels() {
 export async function liveCodexModels() {
   const [command, ...args] = executable();
   return new Promise((resolve, reject) => {
-    const child = spawn(command, [...args, 'app-server'], { windowsHide: true, stdio: ['pipe','pipe','ignore'] });
+    const child = spawn(command, [...args, 'app-server'], { env:codexEnvironment(), windowsHide: true, stdio: ['pipe','pipe','ignore'] });
     const timer = setTimeout(() => finish(new Error('查询 CLI 超时')), 8000);
     const models = [];
     function finish(error) {
@@ -47,6 +49,43 @@ export async function liveCodexModels() {
     });
     send('initialize', { clientInfo: { name: 'ai_chat_room', version: '1' } }, 1);
   });
+}
+
+function preferredPwsh() {
+  if (process.platform !== 'win32') return null;
+  const candidates = [
+    join(homedir(), '.cache', 'codex-runtimes', 'codex-primary-runtime', 'dependencies', 'native', 'powershell', 'pwsh.exe'),
+    ...(process.env.PATH || '').split(delimiter)
+      .filter(dir => /OpenAI\.CodexPrimaryRuntime[^\\/]*[\\/]dependencies[\\/]native[\\/]powershell$/i.test(dir))
+      .map(dir => join(dir, 'pwsh.exe'))
+  ];
+  return candidates.find(path => existsSync(path)) ?? null;
+}
+
+function codexEnvironment() {
+  const env = {...process.env};
+  for (const key of ['CODEX_WINDOWS_REGISTERED_CORE', 'CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY',
+    'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_APP_RUNTIME_CLI_PATH', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID',
+    'CODEX_TOOL_CALL_ID', 'CODEX_INTERNAL_ORIGINATOR_OVERRIDE']) delete env[key];
+  const shell = preferredPwsh();
+  if (shell) {
+    const key = Object.keys(env).find(name => name.toLowerCase() === 'path') || 'Path';
+    env[key] = dirname(shell) + delimiter + (env[key] || '');
+  }
+  return env;
+}
+
+export async function codexInstallation() {
+  const result = {shell:preferredPwsh(), command:null};
+  try {
+    const [command, ...args] = executable();
+    result.command = args.at(-1) || command;
+    const {stdout} = await promisify(execFile)(command, [...args, '--version'], {
+      env:codexEnvironment(), windowsHide:true, timeout:8000
+    });
+    result.version = stdout.trim();
+  } catch (error) { result.error = error.stderr?.trim() || error.message; }
+  return result;
 }
 
 function executable() {
@@ -92,8 +131,9 @@ export async function sessionContext(sessionId, since, home = process.env.CODEX_
 
 export function runCodex(member, prompt, { correction = false } = {}) {
   const [command, ...args] = executable();
-  args.push('exec', '--sandbox', 'workspace-write');
-  if (member.secondWorkspace) args.push('--add-dir', member.secondWorkspace);
+  const sandbox = sandboxMode(member.permission);
+  args.push('exec', '--sandbox', sandbox);
+  if (sandbox === 'workspace-write' && member.secondWorkspace) args.push('--add-dir', member.secondWorkspace);
   if (member.sessionId) args.push('resume');
   if (member.effort) args.push('-c', 'model_reasoning_effort=' + JSON.stringify(member.effort));
   if (member.model) args.push('--model', member.model);
@@ -104,10 +144,7 @@ export function runCodex(member, prompt, { correction = false } = {}) {
 
   return new Promise((resolve, reject) => {
     // Standalone CLI processes have no desktop package identity or parent thread.
-    const env = { ...process.env };
-    for (const key of ['CODEX_WINDOWS_REGISTERED_CORE', 'CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY',
-      'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_APP_RUNTIME_CLI_PATH', 'CODEX_THREAD_ID', 'CODEX_SESSION_ID',
-      'CODEX_TOOL_CALL_ID', 'CODEX_INTERNAL_ORIGINATOR_OVERRIDE']) delete env[key];
+    const env = codexEnvironment();
     const started = Date.now();
     const child = spawn(command, args, { cwd: member.cwd, env, windowsHide: true, shell: false });
     let sessionId;
