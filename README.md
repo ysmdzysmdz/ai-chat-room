@@ -17,13 +17,22 @@ npm start
 
 点名消息先进入群记录，服务端等待 3 秒后再投递给接收人。点击当前群的「暂停对话」可以暂停待投递的接力。如果 AI 已开始回复，系统会收下这次回复，再暂停下一次投递。点击「继续本轮接力」后，原接收人会在新的 3 秒等待结束后收到消息。
 
-添加成员时可以选择 Agent 类型和模型。Codex CLI 已接入，Claude 和 DSH 为待接入选项。模型输入框提供本机 Codex 缓存中的候选 ID，也支持手动输入。点击群成员旁的「模型」即可修改，留空时由 CLI 决定。后续调用继续使用成员原有会话，群聊日志保留每次调用的模型设置。
+添加成员时可以选择 Agent 类型和模型。已接入 Codex CLI 和 DeepSeek Harness（DSH），Claude 尚未接入。以下模型选项目前用于 Codex：模型输入框提供本机 Codex 缓存中的候选 ID，也支持手动输入。点击群成员旁的「模型」即可修改，留空时由 CLI 决定。后续调用继续使用成员原有会话，群聊日志保留每次调用的模型设置。
 
 新增 Agent 时，按 `server/base-agent.js` 中的 JSDoc `BaseAgent` 契约实现一个 JavaScript 适配器，再在 `server/agents.js` 注册。必须提供 `id`、`name` 和 `run(member, prompt, options)`。适配器负责用传入的成员设置选择工作目录、模型和续接会话，返回 `{ sessionId, answer, context? }`。`answer` 是原始回复字符串，`options?.correction` 表示只修正唤醒目标；`context` 可提供 `{used, capacity}`。
 
-可按运行器能力选填 `listModels()`（实时列表）、`cachedModels()`（本地缓存）、`diagnose(member)`（启动检查）、`shellProbe`（真实环境检查）及 `sessions`（会话 ID 校验和删除）。群聊只调用这些统一方法，不认识具体 CLI 命令。同一适配器可以被多个成员共用，会话仍分别保存在成员上。未接入的 Claude、DSH 只作为不可选条目显示。
+可按运行器能力选填 `listModels()`（实时列表）、`cachedModels()`（本地缓存）、`diagnose(member)`（启动检查）、`shellProbe`（真实环境检查）及 `sessions`（会话 ID 校验和删除）。群聊只调用这些统一方法，不认识具体 CLI 命令。同一适配器可以被多个成员共用，会话仍分别保存在成员上。未接入的 Claude 只作为不可选条目显示。
 
 后续范围和验收标准见 [BaseAgent 迁移计划](docs/base-agent-migration.md)。
+
+### DeepSeek Harness（DSH）
+
+1. 安装官方 CLI，已验证版本为 `npm install -g @deepseek-ai/dsh@0.2.2-rc.5`。应用使用 PATH 上的 `dsh`；Windows 上若只有 npm 的 `dsh.cmd`，可把 `CHAT_ROOM_DSH_ENTRY` 设为 `@deepseek-ai/dsh/lib/bin.js` 的绝对路径，以 Node 直接运行，不经命令解释器。
+2. 配置 **启动聊天室的环境**，不是在聊天里输入密钥。DSH 使用 `acp` profile 的模型和凭据（默认官方路由可用 `DEEPSEEK_API_KEY`）；可设置 `DSH_HOME` 来隔离该项目的 DSH 配置和会话。换 `DSH_HOME` 不会读取原位置的会话。参见 [DSH ACP 文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/acp/acp/README.md)。
+3. 在「添加 AI 成员」选择 DSH、项目目录，并明确选择「不受限运行」后点名。群聊不对 DSH 应用 Codex 的权限隔离，DSH 自身策略仍生效，群聊不会自动批准 ACP 工具权限请求。建议先用测试目录。
+
+首版支持文本、群聊点名接力、按成员续接和保存 DSH 回报的上下文用量。同一成员下次被点名会续接其原会话，重启聊天室也一样。附件暂不传入图片；群聊内模型切换、会话删除、实时流式输出和 Steer 暂不提供。删群不会删除 DSH 保留的记录。
+
 
 建群时，群管家只欢迎随群加入的 AI 成员。之后添加 AI 成员时也会发送欢迎消息。点击消息里的「群指南.md」或「群成员资料.md」，可在侧栏预览当前群的 Markdown 文档。两份文件都位于群管家的第二工作目录。
 

@@ -1,5 +1,6 @@
 import {defineAgent,agentCapabilities,AgentError} from './base-agent.js';
 import {codexAgent} from './codex.js';
+import {dshAgent} from './dsh.js';
 
 export const defaultAgentId = 'codex';
 
@@ -54,8 +55,8 @@ export function createAgentRegistry(adapters, planned = []) {
   };
 }
 
-export const agentRegistry = createAgentRegistry([codexAgent], [
-  {id:'claude',name:'Claude'}, {id:'dsh',name:'DSH'}
+export const agentRegistry = createAgentRegistry([codexAgent,dshAgent], [
+  {id:'claude',name:'Claude'}
 ]);
 export const agentCatalog = agentRegistry.catalog;
 export const runAgent = agentRegistry.run;

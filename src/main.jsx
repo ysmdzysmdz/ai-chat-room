@@ -329,6 +329,7 @@ function Setup({ type, cwd, close, save, agents = [], member, defaultPermission 
         <option value="" disabled>请选择是否授权，不会沿用群默认权限</option>
         <option value="danger-full-access">明确允许不受限运行</option>
       </select></label>)}
+    {!group && provider === 'dsh' && <p className="hint">文本对话使用 DSH 的 ACP 配置和默认模型，暂不向成员传递图片。</p>}
     {!group && caps.models && <><label>模型<select aria-label="模型" name="model" value={model} onChange={e => setModel(e.target.value)}>
       <option value="">CLI 默认模型</option>{model && model !== '@custom' && !selected && <option>{model}</option>}
       {models.map(m => <option key={m.id}>{m.id}</option>)}<option value="@custom">手动输入…</option></select></label>

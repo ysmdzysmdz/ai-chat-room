@@ -8,9 +8,9 @@ test('registration enforces the BaseAgent contract and does not offer unimplemen
   assert.throws(() => createAgentRegistry([{id:'bad',name:'Bad',run:async()=>null,listModels:42}]), /方法无效/);
   assert.throws(() => createAgentRegistry([{id:'test',name:'Test',run:async()=>null}],[{id:'test',name:'Duplicate'}]), /重复/);
   assert.throws(() => agentRegistry.get('claude'), /Claude.*尚未接入/);
-  assert.throws(() => agentRegistry.get('dsh'), /DSH.*尚未接入/);
+  assert.equal(agentRegistry.get('dsh').features.resume,true);
   assert.deepEqual(agentRegistry.catalog().map(({id, available,liveModels})=>[id,available,liveModels]),
-    [['codex',true,true],['claude',false,false],['dsh',false,false]]);
+    [['codex',true,true],['dsh',true,false],['claude',false,false]]);
   const invalid = createAgentRegistry([{id:'bad',name:'Bad',run:async()=>({answer:42})}]);
   await assert.rejects(invalid.run({provider:'bad'},'prompt'), /sessionId 和 answer/);
 });

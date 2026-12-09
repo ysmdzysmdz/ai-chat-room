@@ -271,7 +271,7 @@ test('invalid format gets one repair in original session', async t => {
 test('model edits preserve sessions and record the per-call selection', async t => {
   const { room, store, post, calls } = setup(t, ['invalid', reply('确认'), reply('完成')]);
   const dev = store.get(room.id).members[0];
-  for (const provider of ['claude', 'dsh', 'unknown'])
+  for (const provider of ['claude', 'unknown'])
     assert.throws(() => store.addMember(room.id, {name:'测试',role:'测试',provider}), /尚未接入/);
   store.setModel(room.id, dev.id, 'model-a');
   await post('@开发 开始');
