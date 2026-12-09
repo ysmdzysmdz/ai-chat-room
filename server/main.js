@@ -1,4 +1,3 @@
-import { liveCodexModels } from './codex.js';
 import http from 'node:http';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -8,7 +7,7 @@ import { readGuide } from './steward.js';
 import { readLocalPreview } from './file-preview.js';
 import { Rooms } from './rooms.js';
 import { runtimeReport } from './report.js';
-import { agentCatalog } from './agents.js';
+import { agentCatalog, agentRegistry } from './agents.js';
 import { browseDirectories } from './directories.js';
 
 let port = Number(process.env.PORT || 4317);
@@ -39,7 +38,10 @@ const server = http.createServer(async (req, res) => {
   }
   const path = new URL(req.url, 'http://' + host).pathname;
   try {
-    if (path === '/api/rooms/codex-models' && req.method === 'GET') return json(res, 200, await liveCodexModels());
+    const agentModels = path.match(/^\/api\/rooms\/agents\/([a-z0-9-]+)\/models$/);
+    if (agentModels && req.method === 'GET') return json(res, 200, await agentRegistry.listModels(agentModels[1]));
+    if (path === '/api/rooms/codex-models' && req.method === 'GET')
+      return json(res, 200, await agentRegistry.listModels('codex'));
     if (path === '/api/rooms/directories' && req.method === 'POST') {
       return json(res, 200, await browseDirectories((await body(req)).path));
     }
@@ -62,6 +64,13 @@ const server = http.createServer(async (req, res) => {
       const values = await body(req);
       return json(res, 200, store.manageMember(decodeURIComponent(profile[1]), decodeURIComponent(profile[2]), values, req.method === 'DELETE'));
     }
+    const contextRoute=path.match(/^\/api\/rooms\/by-name\/([^/]+)\/members\/([^/]+)\/context$/);
+    if(contextRoute && req.method==='GET') {
+      const room=store.get(decodeURIComponent(contextRoute[1]));
+      const member=room.members.find(m=>m.kind==='ai' && m.id===decodeURIComponent(contextRoute[2]));
+      if(!member) return json(res,404,{error:'AI 成员不存在'});
+      return json(res,200,{context:await agentRegistry.getContext(member)});
+    }
     const modelRoute = path.match(/^\/api\/rooms\/by-name\/([^/]+)\/members\/([^/]+)\/model$/);
     if (modelRoute && req.method === 'POST') {
       const input = await body(req);
@@ -73,7 +82,7 @@ const server = http.createServer(async (req, res) => {
       const action = route[2];
       if (action === 'settings' && req.method === 'PATCH') return json(res, 200, store.setDefaultPermission(id, (await body(req)).defaultPermission));
       if (!action && req.method === 'PATCH') return json(res, 200, store.rename(id, (await body(req)).name));
-      if (!action && req.method === 'DELETE') { const options = await body(req); return json(res, 200, await store.deleteRoom(id, {deleteCodexSessions:options?.deleteCodexSessions === true})); }
+      if (!action && req.method === 'DELETE') { const options = await body(req); return json(res, 200, await store.deleteRoom(id, {deleteAgentSessions:options?.deleteAgentSessions === true,deleteCodexSessions:options?.deleteCodexSessions === true})); }
       if (req.method === 'GET' && !action) return json(res, 200, store.view(id));
       if (req.method === 'GET' && (action === 'guides' || action === 'files')) {
         const params = new URL(req.url, 'http://' + host).searchParams;

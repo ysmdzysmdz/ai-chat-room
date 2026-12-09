@@ -19,7 +19,11 @@ npm start
 
 添加成员时可以选择 Agent 类型和模型。Codex CLI 已接入，Claude 和 DSH 为待接入选项。模型输入框提供本机 Codex 缓存中的候选 ID，也支持手动输入。点击群成员旁的「模型」即可修改，留空时由 CLI 决定。后续调用继续使用成员原有会话，群聊日志保留每次调用的模型设置。
 
-新增 Agent 时，在 `server/agents.js` 的注册表中提供显示名称和 `run(member, prompt, options)` 适配器，可选提供模型列表。适配器负责在成员工作目录运行、传递模型和续接会话，返回 `{ sessionId, answer }`，可选提供 `context: {used, capacity}`。Codex 回复的上下文用量取自本次会话末次模型请求的 token 统计，界面同时显示对应的窗口上限。其中 `answer` 是原始回复字符串，`options?.correction` 表示本次仅修正唤醒目标。前端从服务端读取可用类型。
+新增 Agent 时，按 `server/base-agent.js` 中的 JSDoc `BaseAgent` 契约实现一个 JavaScript 适配器，再在 `server/agents.js` 注册。必须提供 `id`、`name` 和 `run(member, prompt, options)`。适配器负责用传入的成员设置选择工作目录、模型和续接会话，返回 `{ sessionId, answer, context? }`。`answer` 是原始回复字符串，`options?.correction` 表示只修正唤醒目标；`context` 可提供 `{used, capacity}`。
+
+可按运行器能力选填 `listModels()`（实时列表）、`cachedModels()`（本地缓存）、`diagnose(member)`（启动检查）、`shellProbe`（真实环境检查）及 `sessions`（会话 ID 校验和删除）。群聊只调用这些统一方法，不认识具体 CLI 命令。同一适配器可以被多个成员共用，会话仍分别保存在成员上。未接入的 Claude、DSH 只作为不可选条目显示。
+
+后续范围和验收标准见 [BaseAgent 迁移计划](docs/base-agent-migration.md)。
 
 建群时，群管家只欢迎随群加入的 AI 成员。之后添加 AI 成员时也会发送欢迎消息。点击消息里的「群指南.md」或「群成员资料.md」，可在侧栏预览当前群的 Markdown 文档。两份文件都位于群管家的第二工作目录。
 
@@ -139,4 +143,4 @@ C:/群聊数据/群A/
 
 删除前会提示群消息、附件和调用记录将永久删除。群及成员第二工作目录会从原位置移除，连同手写的 `SECOND-AGENTS.md` 和其他文件保存在应用数据目录的 `.removed-*` 归档中；主要工作目录不删除。已移出群的成员第二目录仍在其原有归档中。
 
-「同时删除本群 AI 成员的本地 Codex 会话记录」默认不勾选。勾选后使用本机 Codex app-server 的 `thread/delete`，仅按完整会话 ID 清理可由本群创建记录证实、且没有其他群引用的会话，包括已移出成员及旧会话。无法确认归属的会话保留；不支持该接口或清理失败时群会保留，可重试，也可取消勾选后仅删除群。已清理的会话不会恢复。
+「同时删除本群 AI 成员的本地会话记录」默认不勾选。勾选后由各已接入且支持删除的运行器按会话 ID 清理；Codex 使用本机 app-server 的 `thread/delete`。只清理能够确认由本群创建、存储范围匹配且没有其他群引用的会话，包括已移出成员的会话。无法确认归属或范围的会话保留；清理失败时群会保留，可重试，也可取消勾选后仅删除群。已清理的会话不会恢复。

@@ -523,3 +523,78 @@ test('archiving cannot move another room’s primary workspace', async t=>{
   await assert.rejects(store.deleteRoom('保留目录'),/主要工作目录/);
   assert.ok(existsSync(join(data,'保留目录','群管家','群指南.md')));
 });
+
+test('a confirmed missing session pauses, then explicit retry replays history, never duplicates published messages',async t=>{
+  const {createAgentRegistry}=await import('../server/agents.js');
+  const inputs=[];
+  const registry=createAgentRegistry([{id:'fixture',name:'Fixture',features:{resume:true,permissions:true},async run(member,prompt){
+    inputs.push({session:member.sessionId,prompt});
+    if(inputs.length===2) throw Object.assign(new Error('missing'),{code:'SESSION_NOT_FOUND'});
+    return {sessionId:'thread:'+inputs.length,sessionCreated:true,answer:reply('答复'+inputs.length)};
+  }}]);
+  const store=new Rooms(':memory:',undefined,0,undefined,registry);t.after(()=>store.db.close());
+  const room=store.create({name:'会话恢复',cwd:process.cwd(),members:[{name:'甲',provider:'fixture'}]});
+  const send=async text=>{store.post(room.id,'@甲 '+text);await store.jobs.get(room.id);};
+  await send('第一条');await send('第二条');
+  assert.equal(inputs.length,2);assert.equal(store.get(room.id).status,'paused');
+  store.retry(room.id);await store.jobs.get(room.id);
+  assert.deepEqual(inputs.map(x=>x.session),[null,'thread:1',null]);
+  for(const text of ['第一条','第二条','答复1'])assert.ok(inputs[2].prompt.includes(text));
+  assert.deepEqual(store.get(room.id).messages.filter(m=>m.author==='甲').map(m=>m.text),['答复1','答复3']);
+  const calls=store.calls(room.id,'甲');
+  assert.equal(calls[2].sourceCallId,calls[1].id);assert.equal(calls[2].replacesSession,'thread:1');
+});
+
+test('repair metrics are separate from the original published reply context',async t=>{
+  const metrics=n=>({used:n,capacity:100});
+  const seq=[{sessionId:'s',context:metrics(11),usage:{input:9,output:2},answer:reply('原始正文','不存在')},
+    {sessionId:'s',context:metrics(33),usage:{input:30,output:3},answer:'{"wake_who":null}'}];
+  const store=new Rooms(':memory:',async()=>seq.shift(),0);t.after(()=>store.db.close());
+  const room=store.create({name:'指标',cwd:process.cwd(),members:[{name:'甲'}]});
+  store.post(room.id,'@甲 运行');await store.jobs.get(room.id);
+  const [original,repair]=store.calls(room.id,'甲');
+  const published=store.get(room.id).messages.at(-1);
+  assert.deepEqual(published.context,metrics(11));assert.equal(published.sourceCallId,original.id);
+  assert.deepEqual(original.context,metrics(11));assert.deepEqual(repair.context,metrics(33));
+  assert.equal(repair.usage.output,3);assert.equal(repair.sourceCallId,original.id);
+});
+
+test('agent cleanup accepts opaque owned session IDs, keeps legacy opt-in Codex-only and protects other scopes',async t=>{
+  const {createAgentRegistry}=await import('../server/agents.js');const removed=[];
+  let created=true,scope='home-one',serial=0;
+  const adapter={id:'example',name:'Example',features:{resume:true,permissions:true},sessions:{
+    scope:()=>scope,normalize:x=>typeof x==='string' && x.startsWith('thread:') ? x : null,
+    remove:async id=>removed.push(id)},async run(){
+      return {sessionId:'thread:'+ ++serial,sessionCreated:created,answer:reply('ok')};
+    }};
+  const store=new Rooms(':memory:',undefined,0,undefined,createAgentRegistry([adapter]));t.after(()=>store.db.close());
+  const create=async name=>{
+    const room=store.create({name,cwd:process.cwd(),members:[{name:'甲',provider:'example'}]});
+    store.post(name,'@甲 去');await store.jobs.get(name);
+    return store.get(room.id);
+  };
+  await create('兼容');await store.deleteRoom('兼容',{deleteCodexSessions:true});
+  await create('来源明确');store.manageMember('来源明确','甲',{},true);
+  await store.deleteRoom('来源明确',{deleteAgentSessions:true});
+  created=false;await create('来源不明');await store.deleteRoom('来源不明',{deleteAgentSessions:true});
+  created=true;await create('不同账号');scope='home-two';
+  await store.deleteRoom('不同账号',{deleteAgentSessions:true});
+  assert.deepEqual(removed,['thread:2']);
+});
+
+test('unsupported permission isolation never silently weakens a member policy',async t=>{
+  const {createAgentRegistry}=await import('../server/agents.js');
+  let ran=false;
+  const registry=createAgentRegistry([{id:'unrestricted',name:'Local',async run(){ran=true;return {sessionId:'ok',answer:reply('OK')};}}]);
+  const store=new Rooms(':memory:',undefined,0,undefined,registry);t.after(()=>store.db.close());
+  store.create({name:'权限',cwd:process.cwd()});
+  store.setDefaultPermission('权限','danger-full-access');
+  const input={name:'甲',provider:'unrestricted'};
+  assert.throws(()=>store.addMember('权限',input),/明确选择/);
+  assert.throws(()=>store.addMember('权限',{...input,permission:'read-only'}),/权限隔离/);
+  const room=store.addMember('权限',{...input,permission:'danger-full-access'});
+  const member=room.members.find(m=>m.id==='甲');
+  member.permission='workspace-write';store.save(room); // capability removed after member creation
+  store.post('权限','@甲 运行');await store.jobs.get('权限');
+  assert.equal(ran,false);assert.equal(store.get('权限').status,'paused');
+});

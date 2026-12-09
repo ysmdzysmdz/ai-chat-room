@@ -1,4 +1,3 @@
-import {deleteCodexThread, isCodexThreadId} from './codex.js';
 import { decodeFiles, turnImages } from './attachments.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
@@ -6,7 +5,8 @@ import {defaultSandbox, sandboxMode} from '../shared/permissions.js';
 import { mkdtempSync, statSync, lstatSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve, sep, relative, isAbsolute } from 'node:path';
 import { uniqueName, createDirectories, moveDirectory } from './workspaces.js';
-import { agentRunner, runAgent } from './agents.js';
+import {cleanupSessions, sessionScope} from './session-lifecycle.js';
+import { agentRegistry, defaultAgentId } from './agents.js';
 import { parseMentions } from '../shared/mentions.js';
 import { saveWithGuides, secondInstructions, steward, stewardRole } from './steward.js';
 import { guideLink, roomGuide, memberRoster, markdownContract } from '../shared/guide-links.js';
@@ -66,13 +66,24 @@ function modelId(value) {
     throw new Error('请输入有效的模型 ID，或留空使用默认模型');
   return value.trim();
 }
-function newMember(input, cwd, members, defaultPermission = defaultSandbox) {
-  const provider = input.provider ?? 'codex';
-  agentRunner(provider);
+function checkAgentSettings(registry, member) {
+  const caps=registry.capabilities(member.provider,member);
+  if (!caps.permissions && member.permission !== 'danger-full-access')
+    throw new Error('此 Agent 不支持权限隔离，不能执行受限权限请求');
+  if (!caps.models && member.model) throw new Error('此 Agent 不支持指定模型');
+  if (!caps.efforts && member.effort) throw new Error('此 Agent 不支持指定思考程度');
+}
+function newMember(input, cwd, members, defaultPermission, registry) {
+  const provider = input.provider ?? defaultAgentId;
+  registry.get(provider);
   const name = uniqueName(input.name, members.map(m => m.id), true);
-  return { id: name, kind: 'ai', role: optionalRole(input.role), cwd: directory(input.cwd || cwd),
+  const member = { id: name, kind: 'ai', role: optionalRole(input.role), cwd: directory(input.cwd || cwd),
     provider, permission:sandboxMode(input.permission === undefined ? defaultPermission : input.permission),
     effort: modelId(input.effort ?? ''), model: modelId(input.model ?? ''), sessionId: null, cursor: 0 };
+  if (!registry.capabilities(provider,member).permissions && input.permission !== 'danger-full-access')
+    throw new Error('此 Agent 不支持权限隔离；须明确选择完全访问才能添加');
+  checkAgentSettings(registry,member);
+  return member;
 }
 function append(room, author, text, extra = {}) {
   room.messages.push({ seq: room.messages.length + 1, at: new Date().toISOString(), author, text, ...extra });
@@ -90,10 +101,10 @@ function alreadyAnswered(room, id, seq) {
   // that reply is a new delivery, while earlier inputs have been consumed.
   return member?.kind === 'ai' && Number.isInteger(seq) && seq < member.cursor;
 }
-function requestPrompt(room, member, db) {
+function requestPrompt(room, member, db, imagesAllowed = true) {
   let excerptBudget = 4000;
   const unread = room.messages.slice(member.cursor).filter(m => m.author !== 'system');
-  const images = turnImages(db, room.id, unread);
+  const images = imagesAllowed ? turnImages(db, room.id, unread) : [];
   const imageNumbers = new Map(images.map((file, i) => [file.id, i + 1]));
   const messages = unread.map(row => {
       const message = {seq:row.seq, sender:row.memberId ?? row.authorName ?? row.author,
@@ -118,7 +129,7 @@ function requestPrompt(room, member, db) {
 }
 
 export class Rooms {
-  constructor(file, run = runAgent, deliveryDelay = 3000, deleteThread = deleteCodexThread) {
+  constructor(file, run, deliveryDelay = 3000, deleteThread, registry = agentRegistry) {
     this.cache = file === ':memory:' ? null : dirname(resolve(file));
     this.db = new DatabaseSync(file);
     this.db.exec('CREATE TABLE IF NOT EXISTS rooms (id TEXT PRIMARY KEY, data TEXT NOT NULL)');
@@ -132,9 +143,15 @@ export class Rooms {
     UPDATE member_calls SET status = 'interrupted' WHERE status = 'running'`);
     this.db.exec('CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, roomId TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, bytes BLOB NOT NULL); CREATE INDEX IF NOT EXISTS attachments_by_room ON attachments(roomId)');
     this.db.exec('CREATE TABLE IF NOT EXISTS deleted_room_sessions (roomId TEXT NOT NULL, session TEXT NOT NULL, PRIMARY KEY(roomId,session))');
+    const cols=new Set(this.db.prepare('PRAGMA table_info(member_calls)').all().map(c=>c.name));
+    for (const [name,type] of Object.entries({sessionCreated:'INTEGER',sessionScope:'TEXT',context:'TEXT',usage:'TEXT',
+        sourceCallId:'INTEGER',replacesSession:'TEXT'})) {
+      if (!cols.has(name)) this.db.exec('ALTER TABLE member_calls ADD COLUMN '+name+' '+type);
+    }
     this.deleting = new Set();
     this.deleteThread = deleteThread;
-    this.run = run;
+    this.registry = registry;
+    this.run = run ?? registry.run.bind(registry);
     this.deliveryDelay = deliveryDelay;
     this.controls = new Map();
     this.jobs = new Map();
@@ -156,24 +173,39 @@ export class Rooms {
   all() { return this.db.prepare('SELECT data FROM rooms ORDER BY rowid').all().map(row => JSON.parse(row.data)); }
   calls(roomId, memberId) {
     return this.db.prepare('SELECT * FROM member_calls WHERE roomId = ? AND memberId = ? ORDER BY id')
-      .all(roomId, memberId);
+      .all(roomId, memberId).map(c=>({...c,context:c.context ? JSON.parse(c.context) : null,usage:c.usage ? JSON.parse(c.usage) : null}));
   }
-  async invoke(room, member, phase, prompt, options) {
+  async invoke(room, member, phase, prompt, options, sourceCallId = null) {
+    checkAgentSettings(this.registry,member);
+    const adapter=this.registry.get(member.provider);
+    const input=this.registry.capabilities(member.provider,member).resume ? member : {...member,sessionId:null,cursor:0};
+    const scope=sessionScope(adapter,input);
     const { lastInsertRowid } = this.db.prepare(`INSERT INTO member_calls
-      (roomId, memberId, phase, started, status, inputSession, prompt, provider, model, effort)
-      VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)`)
-      .run(room.id, member.id, phase, new Date().toISOString(), member.sessionId, prompt, member.provider, member.model, member.effort || '');
+      (roomId, memberId, phase, started, status, inputSession, prompt, provider, model, effort,sessionScope,sourceCallId,replacesSession)
+      VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?,?,?,?)`)
+      .run(room.id, member.id, phase, new Date().toISOString(), input.sessionId, prompt, member.provider, member.model, member.effort || '', scope,sourceCallId,member.replacingSession || null);
     let result;
     try {
-      result = await this.run(member, prompt, options);
+      if (input.sessionId && member.sessionScope != null && member.sessionScope !== scope)
+        throw Object.assign(new Error('会话存储位置已变更'),{code:'SESSION_NOT_FOUND'});
+      result = await this.run(input, prompt, options);
     } catch (error) {
       this.db.prepare("UPDATE member_calls SET status = 'failed', error = ? WHERE id = ?")
         .run(error.message || String(error), lastInsertRowid);
+      if (error.code === 'SESSION_NOT_FOUND' && input.sessionId) {
+        member.sessionRecovery={sessionId:member.sessionId, callId:Number(lastInsertRowid)};
+        this.save(room);
+        throw new Error('成员原会话不存在。点击重试将创建新会话并从头重放群消息。');
+      }
       throw error;
     }
-    this.db.prepare("UPDATE member_calls SET status = 'completed', outputSession = ?, answer = ? WHERE id = ?")
-      .run(result.sessionId, result.answer, lastInsertRowid);
-    return result;
+    this.db.prepare("UPDATE member_calls SET status = 'completed', outputSession = ?, answer = ?, context=?, usage=?, sessionCreated=? WHERE id = ?")
+      .run(result.sessionId, result.answer, result.context==null ? null : JSON.stringify(result.context),
+        result.usage==null ? null : JSON.stringify(result.usage),result.sessionCreated===true ? 1 : 0,lastInsertRowid);
+    member.sessionScope=scope;
+    delete member.replacingSession;
+    delete member.recoveryCallId;
+    return {...result,callId:Number(lastInsertRowid)};
   }
   mutable(id) {
     if (this.deleting.has(id)) throw new Error('正在删除本群，请稍后再试');
@@ -213,7 +245,7 @@ export class Rooms {
     const room = { id: name, name, cwd: directory(cwd), defaultPermission:defaultSandbox,
       members: [], messages: [], limit, status: 'idle', target: null, count: 0 };
     const defaults = [{id:'用户', kind:'human'}, {id:'群管家', kind:'bot', role:stewardRole}];
-    for (const input of members) room.members.push(newMember(input, room.cwd, [...defaults, ...room.members]));
+    for (const input of members) room.members.push(newMember(input, room.cwd, [...defaults, ...room.members], defaultSandbox, this.registry));
     room.members.push(...defaults);
     const paths = [];
     if (this.cache) {
@@ -231,7 +263,7 @@ export class Rooms {
   addMember(id, input) {
     const room = this.mutable(id);
     if (room.status === 'running') throw new Error('请等待当前回复完成');
-    const member = newMember(input, room.cwd, room.members, room.defaultPermission);
+    const member = newMember(input, room.cwd, room.members, room.defaultPermission, this.registry);
     if (this.cache) member.secondWorkspace = join(this.cache, room.name, member.id);
     room.members.push(member);
     welcome(room, [member]);
@@ -268,7 +300,7 @@ export class Rooms {
       return saveWithGuides(room, () => this.save(room));
     });
   }
-  async deleteRoom(id, {deleteCodexSessions = false} = {}) {
+  async deleteRoom(id, {deleteAgentSessions = false, deleteCodexSessions = false} = {}) {
     const room = this.manageable(id);
     if (this.cache) {
       const groupPath = resolve(this.cache, id);
@@ -289,34 +321,8 @@ export class Rooms {
     }
     this.deleting.add(id);
     try {
-      if (deleteCodexSessions === true) {
-        // Only server-recorded fresh Codex runs establish ownership. A bare ID, a
-        // resumed input, or an ID also used by another room is not proof of ownership.
-        const calls = this.db.prepare('SELECT roomId,provider,status,inputSession,outputSession FROM member_calls').all();
-        const other = new Set();
-        const normalize = v => typeof v === 'string' ? v.toLowerCase() : '';
-        for (const r of this.all()) if (r.id !== id) {
-          for (const m of [...r.members, ...(r.formerMembers || [])]) other.add(normalize(m.sessionId));
-        }
-        for (const c of calls) if (c.roomId !== id) {
-          other.add(normalize(c.inputSession)); other.add(normalize(c.outputSession));
-        }
-        const done = new Set(this.db.prepare('SELECT session FROM deleted_room_sessions WHERE roomId=?').all(id).map(r=>r.session));
-        const sessions = new Set(calls.filter(c => c.roomId === id && c.provider === 'codex' &&
-          c.status === 'completed' && c.inputSession == null).map(c => normalize(c.outputSession)));
-        for (const session of sessions) {
-          if (!isCodexThreadId(session) || other.has(session) || done.has(session)) continue;
-          try { await this.deleteThread(session); }
-          catch (e) { throw new Error('本群尚未删除。Codex 会话清理未完成，可重试；已清理的会话不会恢复。' + e.message); }
-          this.db.prepare('INSERT OR IGNORE INTO deleted_room_sessions VALUES (?,?)').run(id, session);
-          // If a later RPC fails the room stays usable, without attempting to
-          // resume an already deleted session.
-          for (const m of room.members) if (m.provider === 'codex' && normalize(m.sessionId) === session) {
-            m.sessionId = null; m.cursor = 0;
-          }
-          this.save(room);
-        }
-      }
+      if (deleteAgentSessions === true || deleteCodexSessions === true)
+        await cleanupSessions(this, room, deleteAgentSessions !== true);
       return this.changeDirectory(this.cache && join(this.cache, id), this.archivePath(id), () => {
         this.db.prepare('DELETE FROM attachments WHERE roomId = ?').run(id);
         this.db.prepare('DELETE FROM member_calls WHERE roomId = ?').run(id);
@@ -381,8 +387,9 @@ export class Rooms {
     if (room.status === 'running') throw new Error('请等待当前回复完成');
     const member = room.members.find(m => m.id === memberId && m.kind === 'ai');
     if (!member) throw new Error('未找到 AI 成员');
-    member.model = modelId(model);
-    member.effort = modelId(effort);
+    const next = {model:modelId(model),effort:modelId(effort)};
+    checkAgentSettings(this.registry,{...member,...next});
+    Object.assign(member,next);
     return this.save(room);
   }
   targets(room, value, senderId) {
@@ -416,7 +423,7 @@ export class Rooms {
     const targets = this.targets(room, reply.wake_who, sender.id);
     const extra = {memberId:sender.id, wake_who:targets.length > 1 ? targets : targets[0] ?? null};
     if (sender.kind === 'human' && reply.attachments?.length) extra.attachments = reply.attachments;
-    if (sender.kind === 'ai') extra.context = reply.context ?? null;
+    if (sender.kind === 'ai') { extra.context=reply.context ?? null; extra.sourceCallId=reply.sourceCallId; }
     append(room, sender.kind === 'human' ? 'user' : sender.id, reply.text, extra);
     room.queue ??= [];
     for (const id of targets) room.queue.push({id,seq:room.messages.length,sender:sender.id});
@@ -458,6 +465,13 @@ export class Rooms {
   retry(id) {
     const room = this.mutable(id);
     if (room.status !== 'paused' || !room.target) throw new Error('没有待继续的交接');
+    const m=room.members.find(m=>m.id===room.target);
+    if (m?.sessionRecovery && m.sessionId===m.sessionRecovery.sessionId) {
+      m.replacingSession=m.sessionId;
+      m.recoveryCallId=m.sessionRecovery.callId;
+      m.sessionId=null; m.cursor=0;
+      delete m.sessionScope; delete m.sessionRecovery;
+    }
     room.count = 0;
     this.start(room);
     return this.get(id);
@@ -521,16 +535,24 @@ export class Rooms {
         return;
       }
       control.inFlight = true;
+      const caps=this.registry.capabilities(member.provider,member);
+      const history=()=>requestPrompt(room,caps.resume ? member : {...member,cursor:0,sessionId:null},this.db,caps.images);
+      let originalCall;
       const ask = async (phase, {prompt, images}) => {
-        const result = await this.invoke(room, member, phase, prompt, images?.length ? {images} : undefined);
+        const result = await this.invoke(room, member, phase, prompt, images?.length ? {images} : undefined, originalCall?.callId ?? member.recoveryCallId);
+        originalCall ??= result;
         member.sessionId = result.sessionId;
         this.save(room);
         const parsed = parseReply(result.answer);
-        if (parsed) parsed.context = result.context ?? null;
+        if (parsed) { parsed.context = originalCall.context ?? null; parsed.sourceCallId=originalCall.callId; }
         return parsed;
       };
-      let reply = room.pendingReply || await ask('reply', requestPrompt(room, member, this.db));
-      if (!reply) reply = await ask('format', {prompt:'格式错误，请按群指南的发言格式重新输出 JSON。' + markdownContract});
+      let reply = room.pendingReply || await ask('reply', history());
+      if (!reply) {
+        const previous=caps.resume ? null : history();
+        reply = await ask('format', {images:previous?.images, prompt:(previous ? previous.prompt+'\n上一轮原始回复：'+JSON.stringify(originalCall.answer)+'\n' : '')+
+          '格式错误，请按群指南的发言格式重新输出 JSON。'+markdownContract});
+      }
       if (!reply) { this.pause(room, member.id + ' 的回复格式错误，已暂停。'); return; }
       const valid = target => {
         try { this.targets(room, target, member.id); return true; } catch { return false; }
@@ -538,21 +560,21 @@ export class Rooms {
       if (!valid(reply.wake_who)) {
         room.pendingReply = reply;
         this.save(room);
-        const fix = await this.invoke(room, member, 'handoff', '目标不存在。只输出 JSON {"wake_who": ...}，填有效 id 或 null。成员：' +
-          roster(room), { correction: true });
+        const replay=(!caps.resume || member.replacingSession) ? history() : null;
+        const fix = await this.invoke(room, member, 'handoff', (replay ? replay.prompt+'\n待修正点名的原回复：'+JSON.stringify({text:reply.text,wake_who:reply.wake_who})+'\n' : '')+'目标不存在。只输出 JSON {"wake_who": ...}，填有效 id 或 null。成员：' +
+          roster(room), {correction:true,...(replay?.images.length ? {images:replay.images} : {})},reply.sourceCallId ?? member.recoveryCallId);
         member.sessionId = fix.sessionId;
         room.pendingReply = null;
         let target;
         try { target = JSON.parse(fix.answer)?.wake_who; } catch { /* Invalid correction. */ }
         if (!valid(target)) {
-          append(room, member.id, reply.text, { memberId: member.id, wake_who: null, failed: true, context:fix.context ?? reply.context ?? null });
+          append(room, member.id, reply.text, { memberId: member.id, wake_who: null, failed: true, context:reply.context ?? null, sourceCallId:reply.sourceCallId });
           member.cursor = room.messages.length;
           this.advance(room);
           this.pause(room, room.target ? '唤醒失败，可继续投递其他点名。' : '唤醒失败，请重新点名。');
           return;
         }
         reply.wake_who = target;
-        reply.context = fix.context ?? reply.context;
       }
       member.cursor = room.messages.length + 1;
       this.deliver(room, member, reply);

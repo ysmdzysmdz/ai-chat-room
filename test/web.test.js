@@ -80,7 +80,9 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await expect(page.getByLabel('成员默认权限')).toHaveValue('workspace-write');
   await page.getByLabel('成员默认权限').selectOption('read-only');
   await page.getByRole('button', {name:'保存设置'}).click();
+  await page.route('**/api/rooms/agents/codex/models', r => r.fulfill({json:[{id:'fixture-adapter-model',efforts:['low']}]}));
   await page.getByRole('button', { name: '添加成员' }).click();
+  await expect(page.getByLabel('模型', {exact:true}).locator('option').filter({hasText:'fixture-adapter-model'})).toHaveCount(1);
   await expect(page.getByLabel('成员权限')).toHaveValue('read-only');
   await page.getByLabel('成员权限').selectOption('workspace-write');
   await page.getByLabel('成员名称').fill('测试');
@@ -110,6 +112,7 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await doc.getByRole('button', {name:'关闭'}).click();
   await page.getByRole('button', { name: '测试的资料' }).click();
   const profile = page.getByRole('dialog', { name: '成员资料' });
+  await expect(profile.getByRole('button',{name:'查询最近记录'})).toBeDisabled();
   await expect(profile.getByText(memberDirectory, { exact: true })).toBeVisible();
   await expect(profile.getByText('工作区可写', {exact:true})).toBeVisible();
   const secondary = join(data, '界面验收 #1%', '测试');
@@ -166,6 +169,15 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await expect(page.getByRole('status')).toHaveCount(0);
   await expect(page.locator('.context-usage').last()).toContainText('8%');
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.getByRole('button',{name:'查看群成员'}).click();
+  await page.getByRole('dialog',{name:'群聊信息'}).getByRole('button',{name:'测试的资料'}).click();
+  const queryContext=profile.getByRole('button',{name:'查询最近记录'});
+  await queryContext.click();
+  await expect(profile).toContainText('暂无可验证记录');
+  await page.route('**/members/*/context', request=>request.fulfill({json:{context:{used:1024,capacity:16384}}}));
+  await queryContext.click();
+  await expect(profile).toContainText('1024 / 16384 tokens');
+  await profile.getByRole('button',{name:'关闭'}).click();
   await page.getByRole('button', {name:'群聊日志'}).click();
   const log = page.getByRole('dialog', {name:'群聊日志'});
   await expect(log.getByText('验收记录', {exact:true})).toBeVisible();
@@ -213,7 +225,7 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await page.getByRole('button', {name:'删除群聊'}).click();
   const deletion = page.getByRole('dialog',{name:'确认删除群聊'});
   await expect(deletion).toContainText('将删除成员第二工作目录及其中的文件');
-  const sessions = deletion.getByRole('checkbox',{name:'同时删除本群 AI 成员的本地 Codex 会话记录'});
+  const sessions = deletion.getByRole('checkbox',{name:'同时删除支持清理的运行器为本群创建的会话记录'});
   await expect(sessions).not.toBeChecked();
   await sessions.check();
   await deletion.getByRole('button',{name:'取消'}).click();
@@ -221,7 +233,7 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await expect(sessions).not.toBeChecked();
   const deleted = page.waitForRequest(r=>r.method()==='DELETE');
   await deletion.getByRole('button',{name:'确认删除'}).click();
-  assert.equal((await deleted).postDataJSON().deleteCodexSessions, false);
+  assert.equal((await deleted).postDataJSON().deleteAgentSessions, false);
   await expect(page.getByRole('heading', {name:'界面验收 #1%'})).toBeVisible();
   await page.getByRole('button',{name:'点名成员',exact:true}).click();
   await page.getByRole('dialog',{name:'点名成员'}).getByRole('button',{name:'@全体成员',exact:true}).click();
@@ -253,6 +265,6 @@ test('group deletion sends the selected local Codex option only after confirmati
   const response=page.waitForResponse(r=>r.request().method()==='DELETE');
   await confirm.getByRole('button',{name:'确认删除'}).click();
   const deleted=await response;assert.equal(deleted.status(),200);
-  assert.deepEqual(deleted.request().postDataJSON(),{deleteCodexSessions:true});
+  assert.deepEqual(deleted.request().postDataJSON(),{deleteAgentSessions:true});
   await expect(confirm).toHaveCount(0);
 });

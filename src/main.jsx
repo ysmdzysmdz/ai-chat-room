@@ -53,6 +53,8 @@ function MemberContext({ roomId, member }) {
         <p>运行配置 · {c.provider} / {c.model || '默认模型'} · {c.effort || '默认思考程度'}</p>
         <p>输入会话 · <code>{c.inputSession || '新建会话'}</code></p>
         {c.outputSession && <p>返回会话 · <code>{c.outputSession}</code></p>}
+        {c.context && <ContextUsage message={c}/>}
+        {c.usage && <p>本次调用 tokens：输入 {c.usage.input ?? '未知'} · 缓存输入 {c.usage.cachedInput ?? '未知'} · 输出 {c.usage.output ?? '未知'}</p>}
         <h3>实际输入</h3><pre>{c.prompt}</pre>
         {c.answer != null && <><h3>原始返回</h3><pre>{c.answer}</pre></>}
         {c.error && <pre className="error">{c.error}</pre>}
@@ -281,17 +283,22 @@ function Setup({ type, cwd, close, save, agents = [], member, defaultPermission 
   const editing = type === 'model';
   const [provider, setProvider] = useState(member?.provider || 'codex');
   const [model, setModel] = useState(member?.model || '');
-  const [live, setLive] = useState(null);
-  const [source, setSource] = useState('正在查询本机 CLI…');
-  useEffect(() => {
-    if (group || provider !== 'codex') return;
-    let active = true;
-    api('/codex-models').then(rows => { if (active) { setLive(rows); setSource('来自本机 Codex CLI'); } })
-      .catch(() => { if (active) setSource('CLI 查询失败，显示本地缓存'); });
-    return () => { active = false; };
-  }, [group, provider]);
+  const [modelLookup, setModelLookup] = useState(null);
   const agent = agents.find(a => a.id === provider);
-  const models = (provider === 'codex' && live) || agent?.models || [];
+  const caps = agent?.capabilities ?? {};
+  const liveModels = agent?.liveModels;
+  useEffect(() => {
+    if (group || !liveModels) return;
+    let active = true;
+    api('/agents/' + encodeURIComponent(provider) + '/models')
+      .then(rows => { if (active) setModelLookup({provider, rows}); })
+      .catch(() => { if (active) setModelLookup({provider, failed:true}); });
+    return () => { active = false; };
+  }, [group, provider, liveModels]);
+  const lookup = modelLookup?.provider === provider ? modelLookup : null;
+  const models = lookup?.rows ?? agent?.models ?? [];
+  const source = liveModels ? (lookup?.failed ? 'CLI 查询失败，显示本地缓存' : lookup ? '来自本机 ' + agent.name : '正在查询本机 CLI…')
+    : models.length ? '来自本地缓存' : '该运行器未提供模型列表，可手动输入';
   const selected = models.find(m => m.id === model);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -317,14 +324,18 @@ function Setup({ type, cwd, close, save, agents = [], member, defaultPermission 
     {!group && !editing && <><label>Agent 类型<select name="provider" value={provider} onChange={e => setProvider(e.target.value)}>
       {agents.map(a => <option key={a.id} value={a.id} disabled={!a.available}>{a.name}{a.available ? '' : '（尚未接入）'}</option>)}
     </select></label><label>职责<textarea name="role" maxLength={500} rows="3"/></label></>}
-    {!group && !editing && <PermissionSelect label="成员权限" name="permission" value={defaultPermission}/>}
-    {!group && <><label>模型<select aria-label="模型" name="model" value={model} onChange={e => setModel(e.target.value)}>
+    {!group && !editing && (caps.permissions ? <PermissionSelect label="成员权限" name="permission" value={defaultPermission}/> :
+      <label>运行器未提供权限隔离<select key={provider} name="permission" defaultValue="" required>
+        <option value="" disabled>请选择是否授权，不会沿用群默认权限</option>
+        <option value="danger-full-access">明确允许不受限运行</option>
+      </select></label>)}
+    {!group && caps.models && <><label>模型<select aria-label="模型" name="model" value={model} onChange={e => setModel(e.target.value)}>
       <option value="">CLI 默认模型</option>{model && model !== '@custom' && !selected && <option>{model}</option>}
       {models.map(m => <option key={m.id}>{m.id}</option>)}<option value="@custom">手动输入…</option></select></label>
       {model === '@custom' && <label>模型 ID<input name="model" required maxLength={200}/></label>}
-      <label>思考程度<select key={model} name="effort" defaultValue={model === member?.model ? member.effort || '' : ''}>
-        <option value="">CLI 默认</option>{Array.from(new Set([...(selected?.efforts || []), ...(model === member?.model && member.effort ? [member.effort] : [])])).map(e => <option key={e}>{e}</option>)}</select></label>
-      <p className="hint">{source}</p></>}
+      {caps.efforts && <label>思考程度<select key={model} name="effort" defaultValue={model === member?.model ? member.effort || '' : ''}>
+        <option value="">CLI 默认</option>{Array.from(new Set([...(selected?.efforts || []), ...(model === member?.model && member.effort ? [member.effort] : [])])).map(e => <option key={e}>{e}</option>)}</select></label>}
+      <p className="hint">{source}{selected?.contextCapacity ? ' · 标称上下文上限 '+selected.contextCapacity.toLocaleString()+' tokens' : ''}</p></>}
     {!editing && <div className="directory-field">
       <input type="hidden" name="cwd" value={directory}/>
       <button className="directory-trigger" type="button" aria-haspopup="dialog" ref={directoryButton} disabled={busy}
@@ -345,12 +356,13 @@ function Setup({ type, cwd, close, save, agents = [], member, defaultPermission 
   </>;
 }
 
-function RuntimeReport({room, close}) {
+function RuntimeReport({room, close, agents}) {
   const members = room.members.filter(m => m.kind === 'ai');
   const [member, select] = useState(members[0]?.id || '');
   const [report, setReport] = useState(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const caps=agents.find(a=>a.id===members.find(m=>m.id===member)?.provider)?.capabilities;
   async function check(live) {
     setBusy(true); setReport(null); setError('');
     try { setReport(await api(roomPath(room.id) + '/report', {member, live})); }
@@ -362,9 +374,9 @@ function RuntimeReport({room, close}) {
       <label>测试成员<select value={member} disabled={busy} onChange={e => {select(e.target.value); setReport(null); setError('');}}>
         {members.map(m => <option key={m.id} value={m.id}>{m.id} · {m.provider || 'codex'}</option>)}
       </select></label>
-      <p>快速检查验证 CLI 并查看最近调用。真实测试在独立会话中调用模型两轮，检查 Shell、目录读写、上下文和消息投递。</p>
+      <p>快速检查列出运行器已接入的能力和最近调用。真实测试会调用模型；仅在支持会话续接时测试第二轮。</p>
       <div className="manage-actions"><button disabled={busy} onClick={() => check(false)}>快速检查</button>
-        <button className="primary" disabled={busy} onClick={() => check(true)}>真实会话测试</button></div>
+        <button className="primary" disabled={busy || !caps?.shellProbe} onClick={() => check(true)}>真实会话测试</button></div>
     </> : <p>请先在本群添加一位 AI 成员。</p>}
     {busy && <p role="status">正在检查…</p>}
     {error && <p role="alert">{error}</p>}
@@ -395,20 +407,28 @@ function RoomSettings({room, close, save, openReport}) {
   </Modal>;
 }
 
-function Manage({ room, member, close, save, remove }) {
+function Manage({ room, member, close, save, remove, agents }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [sessions, setSessions] = useState(false);
+  const [metrics,setMetrics]=useState(undefined);
+  const [reading,setReading]=useState(false);
+  async function readContext() {
+    setReading(true);setError('');
+    try {setMetrics((await api(roomPath(room.id)+'/members/'+encodeURIComponent(member.id)+'/context')).context);}
+    catch(e) {setError(e.message);} finally {setReading(false);}
+  }
   const item = member || room;
+  const caps = agents.find(a=>a.id===member?.provider)?.capabilities;
   if (confirming) return <Modal key="delete-room" title="确认删除群聊" close={close} locked={busy}>
     <p>确认删除「{room.name}」？群消息、附件和调用日志将永久删除。</p>
     <p>将删除成员第二工作目录及其中的文件（包括手写的 SECOND-AGENTS.md 和工作成果）。这些目录将移出工作区并保留本地归档；主要工作目录不受影响。</p>
-    <label className="delete-session-option"><input type="checkbox" checked={sessions} disabled={busy} onChange={e=>setSessions(e.target.checked)}/>同时删除本群 AI 成员的本地 Codex 会话记录</label>
+    {agents.some(a=>a.capabilities?.removeSession) && <label className="delete-session-option"><input type="checkbox" checked={sessions} disabled={busy} onChange={e=>setSessions(e.target.checked)}/>同时删除支持清理的运行器为本群创建的会话记录</label>}
     <p className="hint">仅清理可确认由本群创建的会话；其他群共用或来源不明的记录会保留。</p>
     {error && <p role="alert">{error}</p>}
     <div className="manage-actions"><button disabled={busy} onClick={()=>{setSessions(false);setError('');setConfirming(false);}}>取消</button>
-      <button className="danger" disabled={busy} onClick={async()=>{setBusy(true);try {await remove({deleteCodexSessions:sessions});close();} catch(e){setError(e.message);setBusy(false);}}}>确认删除</button></div>
+      <button className="danger" disabled={busy} onClick={async()=>{setBusy(true);try {await remove({deleteAgentSessions:sessions});close();} catch(e){setError(e.message);setBusy(false);}}}>确认删除</button></div>
   </Modal>;
   async function submit(event) {
     event.preventDefault();
@@ -431,8 +451,11 @@ function Manage({ room, member, close, save, remove }) {
       {member?.secondWorkspace && <><dt>第二工作目录</dt><dd>{member.secondWorkspace}</dd></>}
       {item.cwd && <><dt>主要工作目录</dt><dd>{item.cwd}</dd></>}
       {member?.kind === 'ai' && <><dt>模型 / 思考程度</dt><dd>{member.model || '默认'} / {member.effort || '默认'}</dd>
-        <dt>成员权限</dt><dd>{sandboxModes[member.permission ?? defaultSandbox]}</dd>
-        <dt>会话 ID</dt><dd>{member.sessionId || '尚未建立'}</dd></>}
+        <dt>成员权限</dt><dd>{caps?.permissions ? sandboxModes[member.permission ?? defaultSandbox] : '运行器未提供'}</dd>
+        <dt>会话 ID</dt><dd>{member.sessionId || '尚未建立'}</dd>
+        <dt>会话续接</dt><dd>{caps?.resume ? '已接入' : '未接入，每次重新发送上下文'}</dd>
+        {caps?.context && <><dt>会话上下文</dt><dd><button type="button" disabled={reading || !member.sessionId} onClick={readContext}>查询最近记录</button>
+          {metrics ? ' '+metrics.used+' / '+metrics.capacity+' tokens' : metrics===null || !member.sessionId ? ' 暂无可验证记录' : ''}</dd></>}</>}
     </dl>
     {error && <p role="alert" className="error">{error}</p>}
     <div className="manage-actions"><button className="primary" disabled={busy}>保存更改</button>
@@ -564,7 +587,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
       <div className="compose-area">{error && <p role="alert" className="error">{error}</p>}
         {room.status === 'waiting' && room.replyTo && <div className="notice"><p role="status">{room.replyTo} 点名了你。直接发送即可回复，也可以点名其他成员。</p>
           <label className="finish-reply"><input type="checkbox" checked={finishReply} onChange={e => setFinishReply(e.target.checked)}/>未点名时，发到群里并结束本轮</label></div>}
-        {running && <button className="resume" disabled={busy || room.pausing} onClick={pauseConversation}>{room.pausing ? '本次回复后暂停' : '暂停对话'}</button>}
+        {running && <button className="resume" title="当前回复会完成；仅暂停后续投递" disabled={busy || room.pausing} onClick={pauseConversation}>{room.pausing ? '本次回复后暂停' : '暂停对话'}</button>}
         {room.status === 'paused' && room.target && <button className="resume" disabled={busy} onClick={() => send(true)}>继续本轮接力</button>}
         <div className="composer">{completion && <div className="mention-popup" role="listbox" aria-label="点名候选">
           {options.length ? options.map((m,i) => <button role="option" aria-selected={choice === i} key={m.id}
@@ -592,10 +615,10 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
             <button className="primary" onClick={() => send()} disabled={busy || running || (!draft.trim() && !files.length)}><Send size={15}/>发送</button></div></div>
         <div className="keys">Enter 发送 <span>·</span> Shift + Enter 换行</div></div>
     </main><aside className="details">{roster}</aside></div>
-    {panel === 'report' && <RuntimeReport room={room} close={() => setPanel('settings')}/>}
+    {panel === 'report' && <RuntimeReport agents={agents} room={room} close={() => setPanel('settings')}/>}
     {panel === 'settings' && <RoomSettings room={room} openReport={() => setPanel('report')} close={() => setPanel('')}
       save={async values => updated(await api(roomPath(id) + '/settings', values, 'PATCH'))}/>}
-    {(profile || panel === 'manage') && <Manage room={room} member={profile} close={() => setPanel('')} save={async values => {
+    {(profile || panel === 'manage') && <Manage agents={agents} room={room} member={profile} close={() => setPanel('')} save={async values => {
       const next = await api(roomPath(id) + (profile ? '/members/' + encodeURIComponent(profile.id) : ''), values, 'PATCH');
       updated(next); if (!profile) onRename(next);
     }} remove={async (options = {}) => {

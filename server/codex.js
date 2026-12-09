@@ -1,18 +1,56 @@
+import {AgentError} from './base-agent.js';
+import {createHash} from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { glob, open, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve, relative } from 'node:path';
 import { createInterface } from 'node:readline';
 import {sandboxMode} from '../shared/permissions.js';
 import { fileURLToPath } from 'node:url';
+
+/** @type {import('./base-agent.js').BaseAgent} */
+export const codexAgent = {
+  id:'codex',
+  name:'Codex CLI',
+  run:runCodex,
+  features:{resume:true,images:true,models:true,efforts:true,permissions:true},
+  context:(id,since)=>sessionContext(id,since),
+  listModels:liveCodexModels,
+  cachedModels:codexModels,
+  diagnose:codexInstallation,
+  shellProbe:{
+    instructions(platform) {
+      return '请实际使用 exec_command 的默认 shell，不传 shell 参数。' + (platform === 'win32' ?
+        '用 [Environment]::ProcessPath 和 $PSVersionTable.PSVersion.ToString() 获取 shell 的路径、版本。' :
+        '查询当前 shell 进程的可执行路径与版本。');
+    },
+    accepts(shell, version, platform) {
+      return platform === 'win32' ? /[\\/]pwsh\.exe$/i.test(shell) && /^7\./.test(String(version)) : shell.startsWith('/');
+    }
+  },
+  sessions:{normalize:value => isCodexThreadId(value) ? value.toLowerCase() : null, remove:deleteCodexThread, legacyFreshOwnership:true, scope:codexStorageScope}
+};
+
+function codexStorageScope() {
+  const home=resolve(process.env.CODEX_HOME || join(homedir(), '.codex'));
+  let canonical;
+  try {canonical=realpathSync.native(home);} catch(error) {
+    if(error.code!=='ENOENT') throw error;
+    // Existing ancestor symlinks remain part of the storage identity.
+    let ancestor=dirname(home);
+    while(!existsSync(ancestor) && ancestor!==dirname(ancestor)) ancestor=dirname(ancestor);
+    canonical=join(realpathSync.native(ancestor),relative(ancestor,home));
+  }
+  return 'codex:'+createHash('sha256').update(canonical).digest('hex');
+}
 
 export function codexModels() {
   const home = process.env.CODEX_HOME || join(homedir(), '.codex');
   try {
     const cache = JSON.parse(readFileSync(join(home, 'models_cache.json'), 'utf8'));
-    return cache.models.filter(m => m.visibility === 'list' && typeof m.slug === 'string').map(m => ({ id: m.slug, efforts: (m.supported_reasoning_levels || []).map(r => r.effort) }));
+    return cache.models.filter(m => m.visibility === 'list' && typeof m.slug === 'string').map(m => ({ id: m.slug, ...(Number.isSafeInteger(m.context_window) && m.context_window>0 ? {contextCapacity:m.context_window} : {}), efforts: (m.supported_reasoning_levels || []).map(r => r.effort) }));
   } catch { return []; }
 }
 
@@ -147,7 +185,7 @@ function executable() {
     const npmEntry = join(directory, 'node_modules/@openai/codex/bin/codex.js');
     if (existsSync(npmEntry)) return [process.execPath, npmEntry];
   }
-  throw new Error('找不到 Codex CLI，请确认 codex 在 PATH 中。');
+  throw new AgentError('CLI_NOT_FOUND','找不到 Codex CLI，请确认 codex 在 PATH 中。');
 }
 
 // exec's turn.completed usage can span several model requests. Use the final
@@ -207,7 +245,7 @@ export async function runCodex(member, prompt, {correction = false, images = []}
     return {...result, answer:redact(result.answer)};
   } catch (e) {
     failed = true;
-    throw new Error(redact(e.message));
+    throw new AgentError(e.code || 'RUN_FAILED',redact(e.message));
   } finally {
     await rm(dir, {recursive:true, force:true, maxRetries:3}).catch(() => {
       if (!failed) throw new Error('本轮图片临时目录清理失败');
@@ -232,13 +270,12 @@ function runCodexTurn(member, prompt, correction, imagePaths) {
   return new Promise((resolve, reject) => {
     // Standalone CLI processes have no desktop package identity or parent thread.
     const env = codexEnvironment();
-    const started = Date.now();
     const child = spawn(command, args, { cwd: member.cwd, env, windowsHide: true, shell: false });
     let sessionId;
     let answer = '';
     let detail = '';
     let turnError = '';
-    let completed = false;
+    let completed = false, usage;
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -254,14 +291,29 @@ function runCodexTurn(member, prompt, correction, imagePaths) {
       if (event.type === 'thread.started') sessionId = event.thread_id;
       if (event.type === 'item.completed' && event.item?.type === 'agent_message') answer = event.item.text;
       if (event.type === 'turn.failed') turnError = event.error?.message || 'Codex 执行失败';
-      if (event.type === 'turn.completed') completed = true;
+      if (event.type === 'turn.completed') {
+        completed = true;
+        const u=event.usage;
+        if (u) {
+          const counters = Object.fromEntries(Object.entries({input:u.input_tokens,cachedInput:u.cached_input_tokens,output:u.output_tokens})
+            .filter(([,n]) => Number.isSafeInteger(n) && n>=0));
+          if (Object.keys(counters).length) usage=counters;
+        }
+      }
     });
-    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('error', error => { clearTimeout(timer); reject(error.code === 'ENOENT' && existsSync(member.cwd) ? new AgentError('CLI_NOT_FOUND','无法启动 Codex CLI，请检查安装及 PATH') : error); });
     child.once('close', async code => {
       clearTimeout(timer);
       if (timedOut || code !== 0 || turnError || !completed || !sessionId || !answer) {
-        reject(new Error(timedOut ? 'Codex 等待超时' : turnError || detail.trim() || 'Codex 未返回完整回复'));
-      } else resolve({ sessionId, answer, context:await sessionContext(sessionId, started) });
+        const reason = turnError || detail.trim();
+        const missing = isCodexThreadId(member.sessionId) && [
+          'no rollout found for thread id ' + member.sessionId,
+          'thread not found: ' + member.sessionId,
+          'thread/resume: thread/resume failed: no rollout found for thread id ' + member.sessionId + ' (code -32600)'
+        ].some(message => reason === message || (!turnError && reason === 'Error: ' + message));
+        reject(new AgentError(timedOut ? 'TIMEOUT' : missing ? 'SESSION_NOT_FOUND' : !reason ? 'INVALID_REPLY' : 'RUN_FAILED',
+          timedOut ? 'Codex 等待超时，请检查 CLI 后重试' : reason || 'Codex 未返回完整回复'));
+      } else resolve({ sessionId, answer, sessionCreated:!member.sessionId, ...(usage ? {usage} : {}) });
     });
     child.stdin.on('error', () => {}); // Early CLI exit is reported by close.
     child.stdin.end(prompt, 'utf8');
