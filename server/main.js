@@ -39,6 +39,19 @@ const server = http.createServer(async (req, res) => {
   const path = new URL(req.url, 'http://' + host).pathname;
   try {
     const agentModels = path.match(/^\/api\/rooms\/agents\/([a-z0-9-]+)\/models$/);
+    const settings=path.match(/^\/api\/rooms\/agents\/([a-z0-9-]+)\/model-providers\/(settings|discover)$/);
+    if(settings) {
+      const adapter=agentRegistry.get(settings[1]);
+      if(settings[2]==='settings' && req.method==='GET' && adapter.providerSettings) return json(res,200,adapter.providerSettings());
+      if(settings[2]==='discover' && req.method==='POST' && adapter.discoverModels) return json(res,200,await adapter.discoverModels(await body(req)));
+      return json(res,400,{error:'运行器不支持此操作'});
+    }
+    const registration = path.match(/^\/api\/rooms\/agents\/([a-z0-9-]+)\/model-providers$/);
+    if (registration && req.method === 'POST') {
+      const adapter=agentRegistry.get(registration[1]);
+      if (!adapter.registerModelProvider) return json(res,400,{error:'此运行器不支持注册模型提供方'});
+      return json(res,201,await adapter.registerModelProvider(await body(req)));
+    }
     if (agentModels && req.method === 'GET') return json(res, 200, await agentRegistry.listModels(agentModels[1]));
     if (path === '/api/rooms/codex-models' && req.method === 'GET')
       return json(res, 200, await agentRegistry.listModels('codex'));

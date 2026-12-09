@@ -165,3 +165,9 @@ dialog.guide-dialog[open]{display:flex;flex-direction:column}
 
 label.delete-session-option{display:flex;align-items:flex-start;gap:.55rem;line-height:1.5}
 .delete-session-option input[type=checkbox]{width:auto;flex:none;margin:.3em 0 0;padding:0}
+.provider-tabs,.provider-actions,.provider-catalog,.provider-models>div{display:flex;gap:8px;align-items:center}
+.provider-tabs{margin-bottom:16px}.provider-tabs button[aria-pressed=true]{background:#163d35;color:white}
+.provider-fields{border:0;padding:0;display:grid;gap:12px;min-width:0}.provider-fields details label{margin-top:10px}
+.provider-catalog{border-top:1px solid var(--line);padding-top:12px;justify-content:space-between}
+.provider-models{max-height:190px;overflow:auto;display:grid;gap:6px}.provider-models input{flex:1;min-width:0}
+.provider-actions{justify-content:flex-end}.provider-fields small{color:var(--muted)}.provider-fields summary{cursor:pointer}

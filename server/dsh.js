@@ -1,21 +1,40 @@
 import {spawn, execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {realpathSync} from 'node:fs';
+import {existsSync, realpathSync} from 'node:fs';
 import {homedir} from 'node:os';
-import {isAbsolute, resolve} from 'node:path';
+import {delimiter, isAbsolute, join, resolve} from 'node:path';
 import {promisify} from 'node:util';
 import {AgentError, defineAgent} from './base-agent.js';
+
+import {goSettings, discoverModels} from './provider-catalog.js';
+import {providerConfig, saveProvider} from './dsh-providers.js';
 
 const exec = promisify(execFile);
 const maxProtocolLine = 32 * 1024 * 1024;
 const maxReply = 1024 * 1024;
 const normalize = id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(id) ? id : null;
 
+function launcher(entry) {
+  if (entry) return {command:process.execPath, args:[entry]};
+  if (process.platform === 'win32') {
+    for (const item of (process.env.PATH || '').split(delimiter)) {
+      const dir = item.replace(/^"(.*)"$/, '$1');
+      if (!isAbsolute(dir)) continue;
+      const native = join(dir, 'dsh.exe');
+      if (existsSync(native)) return {command:native, args:[]};
+      const script = join(dir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
+      if (existsSync(join(dir, 'dsh.cmd')) && existsSync(script))
+        return {command:process.execPath, args:[script]};
+    }
+  }
+  return {command:'dsh', args:[]};
+}
+
 function configuration() {
   const entry = process.env.CHAT_ROOM_DSH_ENTRY?.trim();
   if (entry && !isAbsolute(entry)) throw new AgentError('CLI_CONFIG','CHAT_ROOM_DSH_ENTRY 必须是 DSH 的绝对入口路径');
   const home = resolve(process.env.DSH_HOME?.trim() || resolve(homedir(), '.dsh'));
-  return {command:entry ? process.execPath : 'dsh', args:entry ? [entry] : [], home, env:{...process.env, DSH_HOME:home}};
+  return {...launcher(entry), home, env:{...process.env, DSH_HOME:home}};
 }
 
 function scope(home) {
@@ -105,11 +124,77 @@ function jsonReply(text) {
   return trimmed.match(/^```(?:json)?[ \t]*\r?\n([\s\S]+?)\r?\n[ \t]*```$/i)?.[1] ?? trimmed;
 }
 
+async function initialize(rpc) {
+  const info=await rpc.request('initialize',{protocolVersion:1,clientCapabilities:{},clientInfo:{name:'ai-chat-room',version:'0.1.0'}});
+  if (info?.protocolVersion!==1 || !info.agentCapabilities?.sessionCapabilities?.close ||
+      !info.agentCapabilities.sessionCapabilities.resume)
+    throw new AgentError('CLI_PROTOCOL','DSH 的 ACP 版本不支持本项目需要的 session/resume 和 session/close');
+}
+
+function modelOption(session) {
+  return session?.configOptions?.find(option => option.id === 'model' && option.type === 'select');
+}
+
+function modelChoices(option) {
+  return (option?.options ?? []).flatMap(item => item.options
+    ? item.options.map(choice => ({id:choice.value, name:item.name+' / '+choice.name}))
+    : [{id:item.value, name:item.name}]);
+}
+
 export function createDshAgent(configure = configuration) {
+  let catalogSession, pendingCatalog;
+  async function readCatalog() {
+    const config = configure();
+    const cwd = process.cwd();
+    const rpc = connect(config, cwd, () => {});
+    let id;
+    try {
+      await initialize(rpc);
+      const params = {cwd, mcpServers:[]};
+      let session;
+      if (catalogSession?.home === config.home) {
+        try {
+          session = await rpc.request('session/resume', {...params, sessionId:catalogSession.id});
+          id = catalogSession.id;
+        } catch (error) {
+          if (!(error instanceof RpcError) || error.rpcCode !== -32602) throw error;
+        }
+      }
+      if (!session) {
+        session = await rpc.request('session/new', params);
+        id = normalize(session?.sessionId);
+        if (!id) throw new AgentError('INVALID_SESSION','DSH 模型查询未返回会话 ID');
+        catalogSession = {home:config.home, id};
+      }
+      return modelChoices(modelOption(session));
+    } finally {
+      try {
+        if (id) await rpc.request('session/close', {sessionId:id}, 5000);
+      } finally { rpc.stop(); }
+    }
+  }
   return defineAgent({
     id:'dsh',
     name:'DSH',
     features:{resume:true},
+    listModels() {
+      pendingCatalog ??= readCatalog().finally(() => { pendingCatalog = undefined; });
+      return pendingCatalog;
+    },
+    providerSettings:()=>goSettings(configure().home),
+    discoverModels,
+    async registerModelProvider(input) {
+      const provider = providerConfig(input);
+      const current = await this.listModels();
+      const prefix = JSON.stringify([provider.id]).slice(0,-1)+',';
+      if (!provider.preset && current.some(model=>model.id.startsWith(prefix))) throw new AgentError('PROVIDER_EXISTS','此提供方 ID 已存在');
+      saveProvider(configure().home,provider);
+      try {
+        const models=await readCatalog();
+        const verified=provider.config.models.every(model=>models.some(row=>row.id===JSON.stringify([provider.id,model.id])));
+        return {verified,models};
+      } catch { return {verified:false,models:[]}; }
+    },
     sessions:{normalize,scope:()=>scope(configure().home)},
     async diagnose(member) {
       const config = configure();
@@ -142,16 +227,25 @@ export function createDshAgent(configure = configuration) {
       });
       let phase='初始化';
       try {
-        const info=await rpc.request('initialize',{protocolVersion:1,clientCapabilities:{},clientInfo:{name:'ai-chat-room',version:'0.1.0'}});
-        if (info?.protocolVersion!==1 || !info.agentCapabilities?.sessionCapabilities?.close ||
-            !info.agentCapabilities.sessionCapabilities.resume)
-          throw new AgentError('CLI_PROTOCOL','DSH 的 ACP 版本不支持本项目需要的 session/resume 和 session/close');
+        await initialize(rpc);
         const params={cwd:member.cwd,mcpServers:[]};
         phase = existing ? '续接会话' : '新建会话';
-        if (existing) await rpc.request('session/resume',{...params,sessionId:existing});
-        else id=normalize((await rpc.request('session/new',params))?.sessionId);
+        const session = existing ? await rpc.request('session/resume',{...params,sessionId:existing})
+          : await rpc.request('session/new',params);
+        if (!existing) id=normalize(session?.sessionId);
         if (!id) throw new AgentError('INVALID_SESSION','DSH 未返回有效的会话 ID');
         active=true;
+        if (member.model) {
+          phase='选择模型';
+          const option = modelOption(session);
+          if (!modelChoices(option).some(choice => choice.id === member.model))
+            throw new AgentError('INVALID_MODEL','DSH 当前未提供所选模型，请在成员设置中重新选择');
+          if (option.currentValue !== member.model) {
+            const updated = await rpc.request('session/set_config_option',{sessionId:id,configId:option.id,value:member.model});
+            if (modelOption(updated)?.currentValue !== member.model)
+              throw new AgentError('INVALID_MODEL','DSH 未确认模型切换，请检查成员模型设置');
+          }
+        }
         phase='群聊对话';
         collecting=true;
         const result=await rpc.request('session/prompt',{sessionId:id,prompt:[{type:'text',text:

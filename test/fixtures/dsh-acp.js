@@ -10,6 +10,8 @@ if (process.argv.includes('--version')) {
 if (process.argv.slice(2).join(' ') !== '--profile acp') process.exit(2);
 const home=process.env.DSH_HOME;
 let active, waiting;
+const choices=['fast','pro'].map(value=>({value,name:value}));
+const configOptions=model=>[{id:'model',type:'select',currentValue:model,options:[{name:'Fixture',options:choices}]}];
 const send=message => process.stdout.write(JSON.stringify({jsonrpc:'2.0',...message})+'\n');
 for await (const line of createInterface({input:process.stdin})) {
   const {method,id,params,result}=JSON.parse(line);
@@ -22,8 +24,8 @@ for await (const line of createInterface({input:process.stdin})) {
       break;
     case 'session/new':
       active=randomUUID();
-      writeFileSync(join(home,active),JSON.stringify({cwd:params.cwd,round:0}));
-      reply({sessionId:active});
+      writeFileSync(join(home,active),JSON.stringify({cwd:params.cwd,round:0,model:'fast'}));
+      reply({sessionId:active,configOptions:configOptions('fast')});
       break;
     case 'session/resume': {
       const path=join(home,params.sessionId);
@@ -33,8 +35,17 @@ for await (const line of createInterface({input:process.stdin})) {
         error(-32602,'Invalid params: session cwd does not match');
       } else {
         active=params.sessionId;
-        reply({});
+        reply({configOptions:configOptions(JSON.parse(readFileSync(path,'utf8')).model)});
       }
+      break;
+    }
+    case 'session/set_config_option': {
+      if (params.configId!=='model' || !choices.some(choice=>choice.value===params.value) || params.sessionId!==active) process.exit(6);
+      const path=join(home,active);
+      const state=JSON.parse(readFileSync(path,'utf8'));
+      state.model=params.value;
+      writeFileSync(path,JSON.stringify(state));
+      reply({configOptions:configOptions(state.model)});
       break;
     }
     case 'session/prompt':

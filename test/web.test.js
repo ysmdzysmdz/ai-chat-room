@@ -51,6 +51,37 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   await page.goto(url);
+  const dshModel='["fixture","pro"]';
+  await page.route('**/api/rooms/agents/dsh/models', route=>route.fulfill({json:[{id:dshModel,name:'Fixture / Pro'}]}));
+  await page.getByRole('button',{name:'添加成员',exact:true}).click();
+  await page.getByLabel('Agent 类型').selectOption('dsh');
+  await page.getByRole('button',{name:/添加第三方模型/}).click();
+  const registration=page.getByRole('dialog',{name:'DSH 运行器设置'});
+  await registration.getByRole('button',{name:'自定义模型 API'}).click();
+  await registration.getByLabel('提供方 ID').fill('fixture-web');
+  await registration.getByLabel('API 地址').fill('https://example.invalid/v1');
+  await registration.getByLabel('API 密钥').fill('fixture-only');
+  for(const [index,id] of ['one','two'].entries()) {
+    await registration.getByRole('button',{name:/添加模型/}).click();
+    await registration.getByLabel('模型 ID '+(index+1)).fill(id);
+  }
+  await page.route('**/api/rooms/agents/dsh/model-providers',route=>{
+    assert.deepEqual(route.request().postDataJSON().models,['one','two']);
+    return route.fulfill({json:{verified:true,models:[]}});
+  });
+  await registration.getByRole('button',{name:'创建提供方'}).click();
+  await expect(registration.getByRole('status')).toContainText('已注册');
+  await registration.getByRole('button',{name:'返回模型选择'}).click();
+  await page.getByLabel('成员名称').fill('DSH成员');
+  await page.getByLabel('运行器未提供权限隔离').selectOption('danger-full-access');
+  await page.getByLabel('模型',{exact:true}).selectOption({label:'Fixture / Pro'});
+  await page.getByRole('dialog').getByRole('button',{name:'添加成员'}).click();
+  await page.getByRole('button',{name:'DSH成员的资料'}).click();
+  await expect(page.getByText('已授权不受限运行（运行器自身策略仍生效）',{exact:true})).toBeVisible();
+  await page.getByRole('dialog').getByRole('button',{name:'关闭'}).click();
+  await page.getByRole('button',{name:'修改DSH成员的模型'}).click();
+  await expect(page.getByLabel('模型',{exact:true})).toHaveValue(dshModel);
+  await page.getByRole('dialog').getByRole('button',{name:'关闭'}).click();
   await page.getByRole('button', { name: '新建群聊' }).click();
   await page.getByLabel('群聊名称').fill('界面验收 #1%');
   const directoryField = page.getByRole('button', { name: /^工作目录/ });

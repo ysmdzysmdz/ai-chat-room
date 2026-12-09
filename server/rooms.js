@@ -61,8 +61,8 @@ function directory(value) {
   if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) throw new Error('工作目录不存在');
   return path;
 }
-function modelId(value) {
-  if (typeof value !== 'string' || value.trim().length > 200 || /[\s\x00-\x1f]/u.test(value.trim()) || value.trim().startsWith('-'))
+function modelId(value, provider) {
+  if (typeof value !== 'string' || value.trim().length > (provider === 'dsh' ? 2048 : 200) || /[\x00-\x1f]/u.test(value.trim()) || (provider !== 'dsh' && /\s/u.test(value.trim())) || value.trim().startsWith('-'))
     throw new Error('请输入有效的模型 ID，或留空使用默认模型');
   return value.trim();
 }
@@ -79,7 +79,7 @@ function newMember(input, cwd, members, defaultPermission, registry) {
   const name = uniqueName(input.name, members.map(m => m.id), true);
   const member = { id: name, kind: 'ai', role: optionalRole(input.role), cwd: directory(input.cwd || cwd),
     provider, permission:sandboxMode(input.permission === undefined ? defaultPermission : input.permission),
-    effort: modelId(input.effort ?? ''), model: modelId(input.model ?? ''), sessionId: null, cursor: 0 };
+    effort: modelId(input.effort ?? ''), model: modelId(input.model ?? '', provider), sessionId: null, cursor: 0 };
   if (!registry.capabilities(provider,member).permissions && input.permission !== 'danger-full-access')
     throw new Error('此 Agent 不支持权限隔离；须明确选择完全访问才能添加');
   checkAgentSettings(registry,member);
@@ -387,7 +387,7 @@ export class Rooms {
     if (room.status === 'running') throw new Error('请等待当前回复完成');
     const member = room.members.find(m => m.id === memberId && m.kind === 'ai');
     if (!member) throw new Error('未找到 AI 成员');
-    const next = {model:modelId(model),effort:modelId(effort)};
+    const next = {model:modelId(model,member.provider),effort:modelId(effort)};
     checkAgentSettings(this.registry,{...member,...next});
     Object.assign(member,next);
     return this.save(room);

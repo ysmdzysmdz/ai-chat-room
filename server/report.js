@@ -3,7 +3,7 @@ import {lstat, readFile, unlink} from 'node:fs/promises';
 import {join} from 'node:path';
 import {Rooms} from './rooms.js';
 import {agentRegistry, defaultAgentId} from './agents.js';
-import {sandboxMode} from '../shared/permissions.js';
+import {sandboxMode, unrestrictedPermissionLabel} from '../shared/permissions.js';
 import {guideFile, rosterFile, steward} from './steward.js';
 
 export async function runtimeReport(store, roomId, memberId, live, registry = agentRegistry) {
@@ -24,7 +24,7 @@ export async function runtimeReport(store, roomId, memberId, live, registry = ag
     add('CLI 启动', cli.error ? '失败' : '通过', [cli.command, cli.error || cli.version].filter(Boolean).join('\n'));
     add('Shell 搜索路径', '配置', cli.shell || '继承服务的 PATH');
   } else add('CLI 启动', '未提供', adapter.name + ' 未提供运行诊断');
-  add('成员运行环境', '配置', [provider, member.model || '默认模型', caps.permissions ? sandboxMode(member.permission) : '权限模式未提供', member.cwd, member.secondWorkspace].filter(Boolean).join('\n'));
+  add('成员运行环境', '配置', [provider, member.model || '默认模型', caps.permissions ? sandboxMode(member.permission) : unrestrictedPermissionLabel(member.permission), member.cwd, member.secondWorkspace].filter(Boolean).join('\n'));
   add('认证与模型可用性','未验证','本机 CLI 可启动不代表已登录，快速检查不调用模型。');
   const last = store.calls(roomId, memberId).at(-1);
   add('最近成员调用', last ? '记录' : '无记录', last ? [last.started, last.status, last.error].filter(Boolean).join('\n') : '尚未调用');

@@ -3,7 +3,7 @@ import Markdown from 'react-markdown';
 import { createRoot } from 'react-dom/client';
 import { maxFiles, maxFileBytes, maxTotalBytes, attachmentLimitHint } from '../shared/attachments.js';
 import { broadcastId, broadcastLabel, mentionPrefix, mentionToken, parseMentions } from '../shared/mentions.js';
-import {defaultSandbox, sandboxModes} from '../shared/permissions.js';
+import {defaultSandbox, sandboxModes, unrestrictedPermissionLabel} from '../shared/permissions.js';
 import { findGuide, guideLink, memberRoster, roomGuide } from '../shared/guide-links.js';
 import { AtSign, Check, ChevronRight, Code2, FileText, Folder, Hash, Layers2, Menu, MessageSquare, MessagesSquare, Plus, ScanLine, Send, SquareTerminal, UserRound, UsersRound, X } from 'lucide-react';
 import './style.css';
@@ -15,6 +15,16 @@ async function api(url, input, method = 'POST') {
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || '请求失败');
   return result;
+}
+function modelLabel(provider, value) {
+  if (provider !== 'dsh') return value || '默认模型';
+  if (!value) return '沿用 DSH 会话模型';
+  try {
+    const route = JSON.parse(value);
+    if (Array.isArray(route) && route.length === 2 && route.every(part => typeof part === 'string'))
+      return route.join(' / ');
+  } catch { /* ACP also permits plain string option values. */ }
+  return value;
 }
 function Avatar({ index = 0, user = false }) {
   const Icon = user ? UserRound : index % 2 ? ScanLine : Code2;
@@ -50,7 +60,7 @@ function MemberContext({ roomId, member }) {
     {error && <p className="error" role="alert">{error}</p>}
     {calls === null ? !error && <p>正在读取…</p> : !calls.length ? <p>暂无调用记录</p> :
       calls.map(c => <details className="call" key={c.id}><summary>{phases[c.phase]} · {callStates[c.status]} <time>{new Date(c.started).toLocaleString('zh-CN')}</time></summary>
-        <p>运行配置 · {c.provider} / {c.model || '默认模型'} · {c.effort || '默认思考程度'}</p>
+        <p>运行配置 · {c.provider} / {modelLabel(c.provider, c.model)} · {c.effort || '默认思考程度'}</p>
         <p>输入会话 · <code>{c.inputSession || '新建会话'}</code></p>
         {c.outputSession && <p>返回会话 · <code>{c.outputSession}</code></p>}
         {c.context && <ContextUsage message={c}/>}
@@ -278,6 +288,85 @@ function PermissionSelect({label, name, value = defaultSandbox}) {
   </select></label>;
 }
 
+function ProviderSettings({agent, close, refresh}) {
+  const [mode,setMode]=useState('preset');
+  const [preset,setPreset]=useState(null);
+  const [loadError,setLoadError]=useState('');
+  const root='/agents/'+agent.id+'/model-providers';
+  useEffect(()=>{
+    let active=true;
+    api(root+'/settings').then(value=>{if(active)setPreset(value);}).catch(e=>{if(active)setLoadError(e.message);});
+    return ()=>{active=false;};
+  },[root]);
+  const [busy,setBusy]=useState(false);
+  return <Modal title={agent.name+' 运行器设置'} close={close} locked={busy}>
+    <div className="provider-tabs" aria-label="提供方类型">{[['preset','第三方模型提供商'],['custom','自定义模型 API']].map(([id,label])=>
+      <button type="button" key={id} disabled={busy} aria-pressed={id===mode} onClick={()=>setMode(id)}>{label}</button>)}</div>
+    {mode==='preset' && !preset ? <p role="status">{loadError || '正在读取提供商配置…'}</p> :
+      <ProviderForm key={mode} {...{mode,preset,root,close,refresh,busy,setBusy}}/>}
+  </Modal>;
+}
+
+function ProviderForm({mode,preset,root,close,refresh,busy,setBusy}) {
+  const builtIn=mode==='preset';
+  const [models,setModels]=useState(builtIn?preset.models:[]);
+  const [message,setMessage]=useState('');
+  const [saved,setSaved]=useState(false);
+  const form=useRef(null);
+  function values() {
+    const data=Object.fromEntries(new FormData(form.current));
+    return {...data,mode,models:[...new Set(models.map(id=>id.trim()).filter(Boolean))]};
+  }
+  async function perform(save) {
+    const data=values();
+    setBusy(true); setMessage('');
+    try {
+      if(!save) {
+        const rows=await api(root+'/discover',data);
+        setModels(current=>[...new Set([...current.filter(Boolean),...rows])]);
+        setMessage(rows.length?'已获取 '+rows.length+' 个模型':'目录为空，可手动添加模型');
+        return;
+      }
+      if(!data.models.length && builtIn) data.models=await api(root+'/discover',data);
+      const result=await api(root,data);
+      form.current.elements.apiKey.value='';
+      setSaved(true); refresh();
+      setMessage(result.verified?'已注册，模型已出现在运行器列表中。':'配置已保存，运行器尚未列出全部模型。');
+    } catch(error) { setMessage(error.message); }
+    finally { setBusy(false); }
+  }
+  const keyField=<label>API 密钥<input name="apiKey" type="password" autoComplete="new-password"
+    placeholder={builtIn?'留空沿用现有认证（OPENCODE_API_KEY）':'输入 API 密钥'}/></label>;
+  return <form ref={form} onSubmit={e=>{e.preventDefault();perform(true);}}>
+    <fieldset disabled={busy || saved} className="provider-fields">
+      {builtIn ? <>
+        <label>提供商<select name="id"><option>opencode-go</option></select></label>
+        {keyField}
+        <small>{preset.hasKey?'已检测到本机认证配置。':'可输入 API 密钥，或在启动环境中设置 OPENCODE_API_KEY。'}</small>
+        <details><summary>自定义设置</summary>
+          <label>API 地址<input name="baseURL" type="url" defaultValue={preset.baseURL}/></label>
+          <label>重试策略<select name="retry" defaultValue={preset.retry}><option value="normal">默认（仅临时错误）</option><option value="always">持续重试直到成功或取消</option></select></label>
+        </details>
+      </> : <>
+        <label>提供方 ID<input name="id" placeholder="acme-gateway" required pattern="[a-z][a-z0-9\-]{0,62}"/></label>
+        <label>显示名称<input name="displayName" maxLength={100}/></label>
+        <label>API 地址<input name="baseURL" type="url" required placeholder="https://gateway.example/v1"/></label>
+        <label>API 协议<select name="api"><option value="openai-completions">OpenAI Chat Completions</option><option value="openai-responses">OpenAI Responses</option><option value="anthropic-messages">Anthropic Messages</option><option value="google-generative-ai">Gemini</option></select></label>
+        {keyField}
+      </>}
+      <div className="provider-catalog"><strong>模型目录</strong><button type="button" onClick={()=>perform(false)}>获取可用模型</button></div>
+      {!models.length && <small>可从接口获取模型，或手动添加模型 ID。</small>}
+      <div className="provider-models">{models.map((id,i)=><div key={i}><input aria-label={'模型 ID '+(i+1)} value={id}
+        onChange={e=>setModels(models.map((old,k)=>k===i?e.target.value:old))}/><button type="button" aria-label={'移除模型 '+(i+1)} onClick={()=>setModels(models.filter((_,k)=>k!==i))}>移除</button></div>)}</div>
+      <button type="button" onClick={()=>setModels([...models,''])}>＋ 添加模型</button>
+    </fieldset>
+    {message && <p role="status">{message}</p>}
+    <div className="provider-actions">{saved ? <button type="button" onClick={close}>返回模型选择</button> : <>
+      <button type="button" disabled={busy} onClick={close}>取消</button>
+      <button className="primary" disabled={busy || (!builtIn && !models.some(id=>id.trim()))}>{busy?'处理中…':builtIn?'保存':'创建提供方'}</button></>}</div>
+  </form>;
+}
+
 function Setup({ type, cwd, close, save, agents = [], member, defaultPermission }) {
   const group = type === 'room';
   const editing = type === 'model';
@@ -286,6 +375,8 @@ function Setup({ type, cwd, close, save, agents = [], member, defaultPermission 
   const [modelLookup, setModelLookup] = useState(null);
   const agent = agents.find(a => a.id === provider);
   const caps = agent?.capabilities ?? {};
+  const [settingsOpen,setSettingsOpen]=useState(false);
+  const [revision,setRevision]=useState(0);
   const liveModels = agent?.liveModels;
   useEffect(() => {
     if (group || !liveModels) return;
@@ -294,10 +385,10 @@ function Setup({ type, cwd, close, save, agents = [], member, defaultPermission 
       .then(rows => { if (active) setModelLookup({provider, rows}); })
       .catch(() => { if (active) setModelLookup({provider, failed:true}); });
     return () => { active = false; };
-  }, [group, provider, liveModels]);
+  }, [group, provider, liveModels, revision]);
   const lookup = modelLookup?.provider === provider ? modelLookup : null;
   const models = lookup?.rows ?? agent?.models ?? [];
-  const source = liveModels ? (lookup?.failed ? 'CLI 查询失败，显示本地缓存' : lookup ? '来自本机 ' + agent.name : '正在查询本机 CLI…')
+  const source = liveModels ? (lookup?.failed ? (provider === 'dsh' ? 'DSH 模型查询失败，请检查 ACP 配置后重新打开' : 'CLI 查询失败，显示本地缓存') : lookup ? '来自本机 ' + agent.name : '正在查询本机 CLI…')
     : models.length ? '来自本地缓存' : '该运行器未提供模型列表，可手动输入';
   const selected = models.find(m => m.id === model);
   const [error, setError] = useState('');
@@ -321,7 +412,7 @@ function Setup({ type, cwd, close, save, agents = [], member, defaultPermission 
   }
   return <><Modal title={group ? '新建群聊' : editing ? member.id + '的模型设置' : '添加 AI 成员'} close={close}><form onSubmit={submit}>
     {!editing && <label>{group ? '群聊名称' : '成员名称'}<input name="name" required maxLength={group ? 60 : 30} autoFocus/></label>}
-    {!group && !editing && <><label>Agent 类型<select name="provider" value={provider} onChange={e => setProvider(e.target.value)}>
+    {!group && !editing && <><label>Agent 类型<select name="provider" value={provider} onChange={e => { setProvider(e.target.value); setModel(''); }}>
       {agents.map(a => <option key={a.id} value={a.id} disabled={!a.available}>{a.name}{a.available ? '' : '（尚未接入）'}</option>)}
     </select></label><label>职责<textarea name="role" maxLength={500} rows="3"/></label></>}
     {!group && !editing && (caps.permissions ? <PermissionSelect label="成员权限" name="permission" value={defaultPermission}/> :
@@ -329,14 +420,15 @@ function Setup({ type, cwd, close, save, agents = [], member, defaultPermission 
         <option value="" disabled>请选择是否授权，不会沿用群默认权限</option>
         <option value="danger-full-access">明确允许不受限运行</option>
       </select></label>)}
-    {!group && provider === 'dsh' && <p className="hint">文本对话使用 DSH 的 ACP 配置和默认模型，暂不向成员传递图片。</p>}
+    {!group && provider === 'dsh' && <p className="hint">新会话使用 DSH 配置的模型，续接时沿用会话模型。指定模型后，下次点名生效。</p>}
     {!group && caps.models && <><label>模型<select aria-label="模型" name="model" value={model} onChange={e => setModel(e.target.value)}>
-      <option value="">CLI 默认模型</option>{model && model !== '@custom' && !selected && <option>{model}</option>}
-      {models.map(m => <option key={m.id}>{m.id}</option>)}<option value="@custom">手动输入…</option></select></label>
+      <option value="">{provider === 'dsh' ? '沿用 DSH 会话模型' : 'CLI 默认模型'}</option>{model && model !== '@custom' && !selected && <option value={model}>{modelLabel(provider,model)}</option>}
+      {models.map(m => <option key={m.id} value={m.id}>{m.name || m.id}</option>)}{provider !== 'dsh' && <option value="@custom">手动输入…</option>}</select></label>
       {model === '@custom' && <label>模型 ID<input name="model" required maxLength={200}/></label>}
       {caps.efforts && <label>思考程度<select key={model} name="effort" defaultValue={model === member?.model ? member.effort || '' : ''}>
         <option value="">CLI 默认</option>{Array.from(new Set([...(selected?.efforts || []), ...(model === member?.model && member.effort ? [member.effort] : [])])).map(e => <option key={e}>{e}</option>)}</select></label>}
       <p className="hint">{source}{selected?.contextCapacity ? ' · 标称上下文上限 '+selected.contextCapacity.toLocaleString()+' tokens' : ''}</p></>}
+    {!group && caps.registerModelProvider && <button type="button" onClick={()=>setSettingsOpen(true)}>{agent.name} 运行器设置 · 添加第三方模型</button>}
     {!editing && <div className="directory-field">
       <input type="hidden" name="cwd" value={directory}/>
       <button className="directory-trigger" type="button" aria-haspopup="dialog" ref={directoryButton} disabled={busy}
@@ -350,6 +442,7 @@ function Setup({ type, cwd, close, save, agents = [], member, defaultPermission 
     {error && <p role="alert" className="error">{error}</p>}
     <button className="primary full" disabled={busy}>{group ? '创建群聊' : editing ? '保存模型' : '添加成员'}</button>
   </form></Modal>
+    {settingsOpen && <ProviderSettings agent={agent} close={()=>setSettingsOpen(false)} refresh={()=>setRevision(n=>n+1)}/>}
     {pickingDirectory && <DirectoryPicker cwd={directory} close={closeDirectoryPicker} select={path => {
       setDirectory(path);
       closeDirectoryPicker();
@@ -451,8 +544,8 @@ function Manage({ room, member, close, save, remove, agents }) {
       {member && <><dt>成员类型</dt><dd>{member.provider || (member.kind === 'bot' ? '本地脚本' : '真人')}</dd></>}
       {member?.secondWorkspace && <><dt>第二工作目录</dt><dd>{member.secondWorkspace}</dd></>}
       {item.cwd && <><dt>主要工作目录</dt><dd>{item.cwd}</dd></>}
-      {member?.kind === 'ai' && <><dt>模型 / 思考程度</dt><dd>{member.model || '默认'} / {member.effort || '默认'}</dd>
-        <dt>成员权限</dt><dd>{caps?.permissions ? sandboxModes[member.permission ?? defaultSandbox] : '运行器未提供'}</dd>
+      {member?.kind === 'ai' && <><dt>模型 / 思考程度</dt><dd>{modelLabel(member.provider, member.model)} / {member.effort || '默认'}</dd>
+        <dt>成员权限</dt><dd>{caps?.permissions ? sandboxModes[member.permission ?? defaultSandbox] : unrestrictedPermissionLabel(member.permission)}</dd>
         <dt>会话 ID</dt><dd>{member.sessionId || '尚未建立'}</dd>
         <dt>会话续接</dt><dd>{caps?.resume ? '已接入' : '未接入，每次重新发送上下文'}</dd>
         {caps?.context && <><dt>会话上下文</dt><dd><button type="button" disabled={reading || !member.sessionId} onClick={readContext}>查询最近记录</button>
@@ -553,7 +646,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   const ai = room.members.filter(m => m.kind === 'ai');
   const editingMember = ai.find(m => 'model-' + m.id === panel);
   const memberLabel = m => m.kind === 'human' ? '你 · 真人成员' : m.kind === 'bot' ? '群管家 · 本地脚本' :
-    (agents.find(a => a.id === m.provider)?.name || m.provider) + ' · ' + (m.model || '默认模型');
+    (agents.find(a => a.id === m.provider)?.name || m.provider) + ' · ' + modelLabel(m.provider, m.model);
   const roster = <>
     <div className="room-buttons"><button className="log-open" onClick={() => setPanel('manage')}>群聊资料</button>
       <button className="log-open" onClick={() => setPanel('settings')}>群聊设置</button></div>

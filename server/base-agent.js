@@ -3,7 +3,7 @@
  * the member's session and read cursor are not.
  * @typedef {{ id:string, provider:string, cwd:string, sessionId:string|null,
  *   secondWorkspace?:string, permission?:string, model?:string, effort?:string }} AgentMember
- * @typedef {{ id:string, efforts:string[], contextCapacity?:number }} AgentModel
+ * @typedef {{ id:string, name?:string, efforts?:string[], contextCapacity?:number }} AgentModel
  * @typedef {{ correction?:boolean, images?:Array<{type:string, bytes:Buffer}> }} AgentOptions
  * @typedef {{ sessionId:string|null, answer:string, sessionCreated?:boolean, usage?:{input?:number,cachedInput?:number,output?:number}, context?:{used:number, capacity:number}|null }} AgentReply
  * @typedef {{ command?:string|null, version?:string, error?:string, shell?:string|null }} AgentDiagnosis
@@ -13,6 +13,9 @@
  *   id:string,
  *   name:string,
  *   run:(member:AgentMember, prompt:string, options?:AgentOptions)=>Promise<AgentReply>,
+ *   providerSettings?:()=>{baseURL:string,models:string[],hasKey:boolean,retry:string},
+ *   discoverModels?:(options:object)=>Promise<string[]>,
+ *   registerModelProvider?:(config:{mode?:"preset"|"custom",id?:string,baseURL?:string,api?:string,apiKeyEnv?:string,apiKey?:string,displayName?:string,retry?:string,models:string[]})=>Promise<{verified:boolean,models:AgentModel[]}>,
  *   listModels?:()=>Promise<AgentModel[]>,
  *   cachedModels?:()=>AgentModel[],
  *   diagnose?:(member:AgentMember)=>Promise<AgentDiagnosis>,
@@ -27,7 +30,7 @@
 export function defineAgent(adapter) {
   if (!adapter?.id || !adapter?.name || !/^[a-z0-9-]+$/.test(adapter.id) || typeof adapter.run !== 'function')
     throw new TypeError('Agent 适配器必须提供 id、name 和 run');
-  for (const key of ['listModels', 'cachedModels', 'diagnose', 'context']) {
+  for (const key of ['listModels', 'cachedModels', 'registerModelProvider', 'providerSettings', 'discoverModels', 'diagnose', 'context']) {
     if (adapter[key] !== undefined && typeof adapter[key] !== 'function')
       throw new TypeError('Agent 适配器方法无效：' + key);
   }
@@ -47,6 +50,7 @@ export function agentCapabilities(adapter) {
   return {
     resume:f.resume === true, images:f.images === true,
     models:f.models === true || Boolean(adapter?.listModels || adapter?.cachedModels),
+    registerModelProvider:Boolean(adapter?.registerModelProvider),
     efforts:f.efforts === true, permissions:f.permissions === true,
     removeSession:Boolean(adapter?.sessions?.remove), context:Boolean(adapter?.context),
     diagnose:Boolean(adapter?.diagnose), shellProbe:Boolean(adapter?.shellProbe),
