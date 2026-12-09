@@ -73,7 +73,7 @@ const server = http.createServer(async (req, res) => {
       const action = route[2];
       if (action === 'settings' && req.method === 'PATCH') return json(res, 200, store.setDefaultPermission(id, (await body(req)).defaultPermission));
       if (!action && req.method === 'PATCH') return json(res, 200, store.rename(id, (await body(req)).name));
-      if (!action && req.method === 'DELETE') { await body(req); return json(res, 200, store.deleteRoom(id)); }
+      if (!action && req.method === 'DELETE') { const options = await body(req); return json(res, 200, await store.deleteRoom(id, {deleteCodexSessions:options?.deleteCodexSessions === true})); }
       if (req.method === 'GET' && !action) return json(res, 200, store.view(id));
       if (req.method === 'GET' && (action === 'guides' || action === 'files')) {
         const params = new URL(req.url, 'http://' + host).searchParams;

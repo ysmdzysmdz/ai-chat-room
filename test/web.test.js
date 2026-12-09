@@ -210,8 +210,18 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await expect(page.getByRole('heading', {name:'新群名'})).toBeVisible();
   await page.getByRole('button', {name:'查看群成员'}).click();
   await page.getByRole('dialog').getByRole('button', {name:'群聊资料'}).click();
-  page.once('dialog', d => d.accept());
   await page.getByRole('button', {name:'删除群聊'}).click();
+  const deletion = page.getByRole('dialog',{name:'确认删除群聊'});
+  await expect(deletion).toContainText('将删除成员第二工作目录及其中的文件');
+  const sessions = deletion.getByRole('checkbox',{name:'同时删除本群 AI 成员的本地 Codex 会话记录'});
+  await expect(sessions).not.toBeChecked();
+  await sessions.check();
+  await deletion.getByRole('button',{name:'取消'}).click();
+  await page.getByRole('button', {name:'删除群聊'}).click();
+  await expect(sessions).not.toBeChecked();
+  const deleted = page.waitForRequest(r=>r.method()==='DELETE');
+  await deletion.getByRole('button',{name:'确认删除'}).click();
+  assert.equal((await deleted).postDataJSON().deleteCodexSessions, false);
   await expect(page.getByRole('heading', {name:'界面验收 #1%'})).toBeVisible();
   await page.getByRole('button',{name:'点名成员',exact:true}).click();
   await page.getByRole('dialog',{name:'点名成员'}).getByRole('button',{name:'@全体成员',exact:true}).click();
@@ -222,4 +232,27 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   assert.deepEqual((await broadcast).postDataJSON(),{text:'确认验收广播',wake_who:'@all'});
   await expect(page.locator('article').filter({hasText:'确认验收广播'}).last().locator('.handoff')).toHaveText('@测试');
   assert.deepEqual(errors, []);
+});
+
+test('group deletion sends the selected local Codex option only after confirmation', async t=>{
+  const data = await mkdtemp(join(tmpdir(),'delete-room-web-'));
+  const server=spawn(process.execPath,['--input-type=module','-e',
+    'import {start} from '+JSON.stringify(new URL('../server/main.js',import.meta.url).href)+';start();'],
+    {cwd:data,env:{...process.env,PORT:'0',CHAT_ROOM_DATA:data,CODEX_HOME:join(data,'empty-codex-home')}});
+  t.after(async()=>{const exited=once(server,'exit');server.kill();await exited;await rm(data,{recursive:true,force:true});});
+  const url=(await once(server.stdout,'data'))[0].toString().match(/http:\/\/127\.0\.0\.1:\d+/)[0];
+  const browser=await chromium.launch({channel:process.env.CHAT_BROWSER || (process.platform==='win32'?'msedge':'chromium')});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({viewport:{width:1440,height:900}});
+  await page.goto(url);
+  await page.getByRole('button',{name:'群聊资料'}).click();
+  await page.getByRole('button',{name:'删除群聊'}).click();
+  const confirm=page.getByRole('dialog',{name:'确认删除群聊'});
+  const option=confirm.getByRole('checkbox');
+  await expect(option).not.toBeChecked();await option.check();
+  const response=page.waitForResponse(r=>r.request().method()==='DELETE');
+  await confirm.getByRole('button',{name:'确认删除'}).click();
+  const deleted=await response;assert.equal(deleted.status(),200);
+  assert.deepEqual(deleted.request().postDataJSON(),{deleteCodexSessions:true});
+  await expect(confirm).toHaveCount(0);
 });

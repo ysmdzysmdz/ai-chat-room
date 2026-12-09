@@ -432,7 +432,7 @@ test('profile and room edits preserve history and removal clears pending handoff
   assert.equal(removed.formerMembers[0].id, '验证员');
   assert.throws(() => store.post(room.id, '@验证员 继续'));
   assert.ok(store.calls(room.id,removed.formerMembers[0].logId).length);
-  store.deleteRoom(room.id);
+  await store.deleteRoom(room.id);
   assert.deepEqual(store.calls(room.id,dev.id), []);
   assert.throws(() => store.get(room.id));
 });
@@ -477,4 +477,49 @@ test('resuming an already answered delivery from an older queue skips the model 
   await store.jobs.get(room.id);
   assert.equal(calls.length, 1);
   assert.equal(store.get(room.id).status, 'idle');
+});
+
+test('optional Codex cleanup deletes only proven, room-exclusive fresh outputs; partial failure is retryable',async t=>{
+  const uid=n=>'10223344-5566-4788-9aab-'+n.toString(16).padStart(12,'0');
+  const data=mkdtempSync(join(tmpdir(),'room-delete-fixture-'));
+  const attempts=[];let fail=true;
+  const store=new Rooms(join(data,'fixture.sqlite'),undefined,0,async id=>{
+    attempts.push(id);if(fail && id===uid(2)) throw new Error('fixture unavailable');
+  });
+  t.after(()=>{store.db.close();rmSync(data,{recursive:true,force:true});});
+  const room=store.create({name:'要删除',cwd:data,members:[{name:'现任'},{name:'前任'}]});
+  const other=store.create({name:'保留',cwd:data,members:[{name:'其他'}]});
+  const record=(r,member,input,out,provider='codex')=>store.db.prepare(
+    "INSERT INTO member_calls(roomId,memberId,phase,started,status,inputSession,outputSession,prompt,provider) VALUES(?,?,'reply','now','completed',?,?,'',?)"
+  ).run(r.id,member,input,out,provider);
+  for (const [name,id] of [['现任',1],['前任',2],['前任',3],['现任',4]]) record(room,name,null,uid(id));
+  record(room,'现任',uid(5),uid(5)); // resume-only is not proof of creation
+  record(room,'现任',null,uid(6),'other-provider');
+  record(room,'现任',null,'../../other');
+  record(other,'其他',uid(4),uid(4));
+  room.members[0].sessionId=uid(1);room.members[1].sessionId=uid(2);store.save(room);
+  store.manageMember(room.id,'前任',{},true);
+  await assert.rejects(store.deleteRoom(room.id,{deleteCodexSessions:true}),/本群尚未删除/);
+  assert.equal(store.get(room.id).members[0].sessionId,null);
+  assert.deepEqual(attempts,[uid(1),uid(2)]);
+  fail=false;
+  await store.deleteRoom(room.id,{deleteCodexSessions:true});
+  assert.deepEqual(attempts,[uid(1),uid(2),uid(2),uid(3)]);
+  assert.equal(store.get(other.id).id,other.id);
+  for(const option of [{},{deleteCodexSessions:false},{deleteCodexSessions:'true'}]){
+    const retained=store.create({name:'默认保留',cwd:data});
+    record(retained,'历史成员',null,uid(100));
+    await store.deleteRoom(retained.id,option);
+  }
+  assert.equal(attempts.length,4);
+});
+
+test('archiving cannot move another room’s primary workspace', async t=>{
+  const data=mkdtempSync(join(tmpdir(),'room-archive-guard-'));
+  const store=new Rooms(join(data,'rooms.sqlite'));
+  t.after(()=>{store.db.close();rmSync(data,{recursive:true,force:true});});
+  store.create({name:'保留目录',cwd:data});
+  store.create({name:'使用者',cwd:join(data,'保留目录','群管家')});
+  await assert.rejects(store.deleteRoom('保留目录'),/主要工作目录/);
+  assert.ok(existsSync(join(data,'保留目录','群管家','群指南.md')));
 });

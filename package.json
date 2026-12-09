@@ -10,7 +10,7 @@
     "build": "vite build",
     "start": "node server/main.js",
     "prestart": "npm run build",
-    "test": "node --test test/rooms.test.js test/broadcast.test.js",
+    "test": "node --test test/rooms.test.js test/broadcast.test.js test/codex-delete.test.js",
     "test:web": "npm run build && node --test test/web.test.js test/markdown.test.js",
     "test:attachments": "npm run build && node --test test/attachments.test.js test/image-delivery.test.js",
     "test:codex": "node test/live.js"

@@ -1,9 +1,10 @@
+import {deleteCodexThread, isCodexThreadId} from './codex.js';
 import { decodeFiles, turnImages } from './attachments.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import {defaultSandbox, sandboxMode} from '../shared/permissions.js';
-import { mkdtempSync, statSync } from 'node:fs';
-import { dirname, join, resolve, sep } from 'node:path';
+import { mkdtempSync, statSync, lstatSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve, sep, relative, isAbsolute } from 'node:path';
 import { uniqueName, createDirectories, moveDirectory } from './workspaces.js';
 import { agentRunner, runAgent } from './agents.js';
 import { parseMentions } from '../shared/mentions.js';
@@ -117,7 +118,7 @@ function requestPrompt(room, member, db) {
 }
 
 export class Rooms {
-  constructor(file, run = runAgent, deliveryDelay = 3000) {
+  constructor(file, run = runAgent, deliveryDelay = 3000, deleteThread = deleteCodexThread) {
     this.cache = file === ':memory:' ? null : dirname(resolve(file));
     this.db = new DatabaseSync(file);
     this.db.exec('CREATE TABLE IF NOT EXISTS rooms (id TEXT PRIMARY KEY, data TEXT NOT NULL)');
@@ -130,6 +131,9 @@ export class Rooms {
     CREATE INDEX IF NOT EXISTS calls_by_member ON member_calls(roomId, memberId, id);
     UPDATE member_calls SET status = 'interrupted' WHERE status = 'running'`);
     this.db.exec('CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, roomId TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, bytes BLOB NOT NULL); CREATE INDEX IF NOT EXISTS attachments_by_room ON attachments(roomId)');
+    this.db.exec('CREATE TABLE IF NOT EXISTS deleted_room_sessions (roomId TEXT NOT NULL, session TEXT NOT NULL, PRIMARY KEY(roomId,session))');
+    this.deleting = new Set();
+    this.deleteThread = deleteThread;
     this.run = run;
     this.deliveryDelay = deliveryDelay;
     this.controls = new Map();
@@ -170,6 +174,10 @@ export class Rooms {
     this.db.prepare("UPDATE member_calls SET status = 'completed', outputSession = ?, answer = ? WHERE id = ?")
       .run(result.sessionId, result.answer, lastInsertRowid);
     return result;
+  }
+  mutable(id) {
+    if (this.deleting.has(id)) throw new Error('正在删除本群，请稍后再试');
+    return this.get(id);
   }
   get(id) {
     const row = this.db.prepare('SELECT data FROM rooms WHERE id = ?').get(id);
@@ -221,7 +229,7 @@ export class Rooms {
     return room;
   }
   addMember(id, input) {
-    const room = this.get(id);
+    const room = this.mutable(id);
     if (room.status === 'running') throw new Error('请等待当前回复完成');
     const member = newMember(input, room.cwd, room.members, room.defaultPermission);
     if (this.cache) member.secondWorkspace = join(this.cache, room.name, member.id);
@@ -231,7 +239,7 @@ export class Rooms {
     return room;
   }
   manageable(id) {
-    const room = this.get(id);
+    const room = this.mutable(id);
     if (room.status === 'running') throw new Error('请等待本轮回复完成');
     return room;
   }
@@ -253,20 +261,70 @@ export class Rooms {
     }
     updateWelcomePaths(room, previousDirectory);
     return this.changeDirectory(this.cache && join(this.cache, id), this.cache && join(this.cache, name), () => {
+      this.db.prepare('UPDATE deleted_room_sessions SET roomId = ? WHERE roomId = ?').run(name, id);
       this.db.prepare('UPDATE attachments SET roomId = ? WHERE roomId = ?').run(name, id);
       this.db.prepare('UPDATE rooms SET id = ? WHERE id = ?').run(name, id);
       this.db.prepare('UPDATE member_calls SET roomId = ? WHERE roomId = ?').run(name, id);
       return saveWithGuides(room, () => this.save(room));
     });
   }
-  deleteRoom(id) {
-    this.manageable(id);
-    return this.changeDirectory(this.cache && join(this.cache, id), this.archivePath(id), () => {
-      this.db.prepare('DELETE FROM attachments WHERE roomId = ?').run(id);
-      this.db.prepare('DELETE FROM member_calls WHERE roomId = ?').run(id);
-      this.db.prepare('DELETE FROM rooms WHERE id = ?').run(id);
-      return {deleted:id};
-    });
+  async deleteRoom(id, {deleteCodexSessions = false} = {}) {
+    const room = this.manageable(id);
+    if (this.cache) {
+      const groupPath = resolve(this.cache, id);
+      if (dirname(groupPath) !== this.cache || !lstatSync(groupPath).isDirectory())
+        throw new Error('群工作区不是应用目录中的普通文件夹，已取消删除');
+      const boundary = realpathSync(groupPath);
+      const inside = (base, path) => {
+        const rel = relative(base, path);
+        return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
+      };
+      for (const r of this.all()) for (const m of [r,...r.members,...(r.formerMembers || [])]) {
+        if (!m.cwd) continue;
+        let primary;
+        try {primary = realpathSync(m.cwd);} catch(e) {if (e.code !== 'ENOENT') throw e;}
+        if (inside(groupPath, resolve(m.cwd)) || (primary && inside(boundary, primary)))
+          throw new Error('群目录内含已登记的主要工作目录，已取消删除');
+      }
+    }
+    this.deleting.add(id);
+    try {
+      if (deleteCodexSessions === true) {
+        // Only server-recorded fresh Codex runs establish ownership. A bare ID, a
+        // resumed input, or an ID also used by another room is not proof of ownership.
+        const calls = this.db.prepare('SELECT roomId,provider,status,inputSession,outputSession FROM member_calls').all();
+        const other = new Set();
+        const normalize = v => typeof v === 'string' ? v.toLowerCase() : '';
+        for (const r of this.all()) if (r.id !== id) {
+          for (const m of [...r.members, ...(r.formerMembers || [])]) other.add(normalize(m.sessionId));
+        }
+        for (const c of calls) if (c.roomId !== id) {
+          other.add(normalize(c.inputSession)); other.add(normalize(c.outputSession));
+        }
+        const done = new Set(this.db.prepare('SELECT session FROM deleted_room_sessions WHERE roomId=?').all(id).map(r=>r.session));
+        const sessions = new Set(calls.filter(c => c.roomId === id && c.provider === 'codex' &&
+          c.status === 'completed' && c.inputSession == null).map(c => normalize(c.outputSession)));
+        for (const session of sessions) {
+          if (!isCodexThreadId(session) || other.has(session) || done.has(session)) continue;
+          try { await this.deleteThread(session); }
+          catch (e) { throw new Error('本群尚未删除。Codex 会话清理未完成，可重试；已清理的会话不会恢复。' + e.message); }
+          this.db.prepare('INSERT OR IGNORE INTO deleted_room_sessions VALUES (?,?)').run(id, session);
+          // If a later RPC fails the room stays usable, without attempting to
+          // resume an already deleted session.
+          for (const m of room.members) if (m.provider === 'codex' && normalize(m.sessionId) === session) {
+            m.sessionId = null; m.cursor = 0;
+          }
+          this.save(room);
+        }
+      }
+      return this.changeDirectory(this.cache && join(this.cache, id), this.archivePath(id), () => {
+        this.db.prepare('DELETE FROM attachments WHERE roomId = ?').run(id);
+        this.db.prepare('DELETE FROM member_calls WHERE roomId = ?').run(id);
+        this.db.prepare('DELETE FROM deleted_room_sessions WHERE roomId = ?').run(id);
+        this.db.prepare('DELETE FROM rooms WHERE id = ?').run(id);
+        return {deleted:id};
+      });
+    } finally { this.deleting.delete(id); }
   }
   manageMember(id, memberId, values, remove = false) {
     const room = this.manageable(id);
@@ -319,7 +377,7 @@ export class Rooms {
     });
   }
   setModel(id, memberId, model, effort = '') {
-    const room = this.get(id);
+    const room = this.mutable(id);
     if (room.status === 'running') throw new Error('请等待当前回复完成');
     const member = room.members.find(m => m.id === memberId && m.kind === 'ai');
     if (!member) throw new Error('未找到 AI 成员');
@@ -365,7 +423,7 @@ export class Rooms {
     this.advance(room);
   }
   post(id, value) {
-    const room = this.get(id);
+    const room = this.mutable(id);
     if (room.status === 'running') throw new Error('请等待当前回复完成');
     const human = room.members.find(m => m.kind === 'human');
     let target = value?.wake_who;
@@ -398,14 +456,14 @@ export class Rooms {
     return this.get(id);
   }
   retry(id) {
-    const room = this.get(id);
+    const room = this.mutable(id);
     if (room.status !== 'paused' || !room.target) throw new Error('没有待继续的交接');
     room.count = 0;
     this.start(room);
     return this.get(id);
   }
   manualPause(id) {
-    const room = this.get(id);
+    const room = this.mutable(id);
     if (room.status === 'paused') return room;
     const control = this.controls.get(id);
     if (!control || room.status !== 'running') throw new Error('当前没有进行中的接力');

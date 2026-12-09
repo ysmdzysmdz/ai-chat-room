@@ -20,11 +20,11 @@ function Avatar({ index = 0, user = false }) {
   const Icon = user ? UserRound : index % 2 ? ScanLine : Code2;
   return <span className={'avatar ' + (user ? 'person' : index % 2 ? 'amber' : 'mint')}><Icon size={19}/></span>;
 }
-function Modal({ title, close, children, className }) {
+function Modal({ title, close, children, className, locked = false }) {
   const ref = useRef(null);
   useEffect(() => { ref.current.showModal(); }, []);
-  return <dialog ref={ref} className={className} aria-label={title} onCancel={close}>
-    <div className="dialog-head"><h2>{title}</h2><button className="icon" aria-label="关闭" onClick={close}><X/></button></div>{children}
+  return <dialog ref={ref} className={className} aria-label={title} onCancel={e=>{e.preventDefault();if(!locked) close();}}>
+    <div className="dialog-head"><h2>{title}</h2><button className="icon" aria-label="关闭" disabled={locked} onClick={close}><X/></button></div>{children}
   </dialog>;
 }
 const phases = {join:'入群初始化', reply:'群聊回复', format:'回复格式修正', handoff:'唤醒目标修正', lookup:'私下查询结果'};
@@ -398,12 +398,23 @@ function RoomSettings({room, close, save, openReport}) {
 function Manage({ room, member, close, save, remove }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [sessions, setSessions] = useState(false);
   const item = member || room;
+  if (confirming) return <Modal key="delete-room" title="确认删除群聊" close={close} locked={busy}>
+    <p>确认删除「{room.name}」？群消息、附件和调用日志将永久删除。</p>
+    <p>将删除成员第二工作目录及其中的文件（包括手写的 SECOND-AGENTS.md 和工作成果）。这些目录将移出工作区并保留本地归档；主要工作目录不受影响。</p>
+    <label className="delete-session-option"><input type="checkbox" checked={sessions} disabled={busy} onChange={e=>setSessions(e.target.checked)}/>同时删除本群 AI 成员的本地 Codex 会话记录</label>
+    <p className="hint">仅清理可确认由本群创建的会话；其他群共用或来源不明的记录会保留。</p>
+    {error && <p role="alert">{error}</p>}
+    <div className="manage-actions"><button disabled={busy} onClick={()=>{setSessions(false);setError('');setConfirming(false);}}>取消</button>
+      <button className="danger" disabled={busy} onClick={async()=>{setBusy(true);try {await remove({deleteCodexSessions:sessions});close();} catch(e){setError(e.message);setBusy(false);}}}>确认删除</button></div>
+  </Modal>;
   async function submit(event) {
     event.preventDefault();
     const deleting = event.nativeEvent.submitter?.value === 'delete';
-    const warning = member ? '移除后将保留历史消息和调用日志。' : '删除后本群的消息和调用日志将永久删除。';
-    if (deleting && !window.confirm('确认' + (member ? '移除成员' : '删除群聊') + '「' + item.id + '」？' + warning)) return;
+    if (deleting && !member) {setError('');setConfirming(true);return;}
+    if (deleting && !window.confirm('确认移除成员「' + item.id + '」？移除后将保留历史消息和调用日志。')) return;
     const values = Object.fromEntries(new FormData(event.currentTarget));
     if (!values.role?.trim()) delete values.role;
     setBusy(true);
@@ -587,8 +598,8 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
     {(profile || panel === 'manage') && <Manage room={room} member={profile} close={() => setPanel('')} save={async values => {
       const next = await api(roomPath(id) + (profile ? '/members/' + encodeURIComponent(profile.id) : ''), values, 'PATCH');
       updated(next); if (!profile) onRename(next);
-    }} remove={async () => {
-      const result = await api(roomPath(id) + (profile ? '/members/' + encodeURIComponent(profile.id) : ''), {}, 'DELETE');
+    }} remove={async (options = {}) => {
+      const result = await api(roomPath(id) + (profile ? '/members/' + encodeURIComponent(profile.id) : ''), options, 'DELETE');
       if (profile) updated(result); else onDelete(id);
     }}/>}
     {panel === 'add' && <Setup type="member" agents={agents} cwd={room.cwd} defaultPermission={room.defaultPermission} close={() => setPanel('')} save={async values => updated(await api(roomPath(id) + '/members', values))}/>}

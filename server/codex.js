@@ -51,6 +51,56 @@ export async function liveCodexModels() {
   });
 }
 
+export const isCodexThreadId = value => typeof value === 'string' &&
+  /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+
+export async function deleteCodexThread(threadId) {
+  if (!isCodexThreadId(threadId)) throw new Error('无效的 Codex 会话 ID');
+  const id = threadId.toLowerCase();
+  const [command, ...args] = executable();
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, [...args, 'app-server'], {
+      env:codexEnvironment(), windowsHide:true, stdio:['pipe','pipe','ignore']
+    });
+    const lines = createInterface({input:child.stdout});
+    let settled = false;
+    const timer = setTimeout(() => finish(new Error('清理 Codex 会话超时')), 10000);
+    function finish(error) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      lines.close();
+      child.stdin.destroy();
+      child.kill();
+      if (error) reject(error); else resolve();
+    }
+    const send = (method, params, requestId) =>
+      child.stdin.write(JSON.stringify({method, params, id:requestId}) + '\n');
+    child.once('error', () => finish(new Error('无法启动 Codex 会话服务')));
+    child.once('close', () => finish(new Error('Codex 会话服务未完成清理便退出')));
+    child.stdin.on('error', () => finish(new Error('无法向 Codex 会话服务发送请求')));
+    lines.on('line', line => {
+      let message;
+      try { message = JSON.parse(line); } catch { return; }
+      if (message?.id === 1) {
+        if (!Object.hasOwn(message, 'result') || message.error)
+          return finish(new Error('无法初始化 Codex 会话服务'));
+        send('initialized', {});
+        send('thread/delete', {threadId:id}, 2);
+      } else if (message?.id === 2) {
+        if (!message.error && Object.hasOwn(message, 'result')) return finish();
+        // A preceding retry may already have removed this exact rollout.
+        if (message.error?.code === -32600 &&
+          message.error.message === 'no rollout found for thread id ' + id) return finish();
+        if (message.error?.code === -32601)
+          return finish(new Error('当前 Codex CLI 不支持删除本地会话，请更新后重试'));
+        finish(new Error('Codex 未能删除指定的本地会话'));
+      }
+    });
+    send('initialize', {clientInfo:{name:'ai_chat_room',version:'1'}}, 1);
+  });
+}
+
 function preferredPwsh() {
   if (process.platform !== 'win32') return null;
   const candidates = [
