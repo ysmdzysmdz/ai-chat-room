@@ -305,6 +305,8 @@ test('the steward welcomes a new member publicly without waking anyone', async t
   const welcome = added.messages.at(-1);
   assert.equal(welcome.memberId, '群管家');
   assert.match(welcome.text, /文档.*职责：维护使用手册.*群指南.md.*群成员资料.md/);
+  assert.ok(welcome.text.includes('[群指南.md](guide:room-guide)'));
+  assert.ok(welcome.text.includes('[群成员资料.md](guide:member-roster)'));
   assert.equal(welcome.wake_who, null);
   assert.equal(added.status, 'idle');
   assert.equal(calls.length, 0);
@@ -314,6 +316,7 @@ test('the steward welcomes a new member publicly without waking anyone', async t
   assert.match(calls[0].prompt, /你是「测试」的成员「文档」/);
   assert.match(calls[0].prompt, /入群之前的群消息/);
   assert.ok(calls[0].prompt.includes(welcome.text));
+  assert.ok(calls[0].prompt.includes('text 使用 Markdown'));
   assert.match(calls[0].prompt, /维护使用手册/);
   assert.deepEqual(store.calls(room.id, '文档').map(c => c.phase), ['reply']);
 });

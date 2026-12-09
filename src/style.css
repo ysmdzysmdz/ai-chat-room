@@ -152,5 +152,11 @@ form .hint+label{margin-top:14px}
 .markdown-body pre{max-width:100%;overflow-x:auto;white-space:pre;background:#eef3ef;padding:.7em .9em;border-radius:8px}
 .markdown-body pre code{background:transparent;padding:0;overflow-wrap:normal}
 .markdown-body a{color:var(--green);text-decoration:underline}
+.markdown-body a.guide-link{display:inline-flex;align-items:center;gap:.25em;max-width:100%;color:#235d94;text-underline-offset:.15em}
+.guide-link svg{flex:none}
+dialog.guide-dialog{inset:0 0 0 auto;margin:0;width:min(520px,100vw);max-width:100vw;height:100dvh;max-height:100dvh;border-radius:16px 0 0 16px}
+dialog.guide-dialog[open]{display:flex;flex-direction:column}
+.guide-content{overflow:auto;min-height:0;overflow-wrap:anywhere}
+@media(max-width:520px){dialog.guide-dialog{border-radius:0;padding:18px}}
 .markdown-body .md-image-label{color:#596b60}
 .markdown-body :last-child{margin-bottom:0}

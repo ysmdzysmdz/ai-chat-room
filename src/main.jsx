@@ -1,10 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import { createRoot } from 'react-dom/client';
 import { maxFiles, maxFileBytes, maxTotalBytes, attachmentLimitHint } from '../shared/attachments.js';
 import { broadcastId, broadcastLabel, mentionToken, parseMentions } from '../shared/mentions.js';
 import {defaultSandbox, sandboxModes} from '../shared/permissions.js';
-import { AtSign, Check, ChevronRight, Code2, Folder, Hash, Layers2, Menu, MessageSquare, MessagesSquare, Plus, ScanLine, Send, SquareTerminal, UserRound, UsersRound, X } from 'lucide-react';
+import { findGuide, guideLink, memberRoster, roomGuide } from '../shared/guide-links.js';
+import { AtSign, Check, ChevronRight, Code2, FileText, Folder, Hash, Layers2, Menu, MessageSquare, MessagesSquare, Plus, ScanLine, Send, SquareTerminal, UserRound, UsersRound, X } from 'lucide-react';
 import './style.css';
 
 async function api(url, input, method = 'POST') {
@@ -82,23 +83,57 @@ function encodeFile(file) {
     reader.readAsDataURL(file);
   });
 }
-// Message text is untrusted. Only explicit HTTP(S) links are interactive;
-// Markdown images never fetch a URL. Room attachments have their own viewer.
-function chatUrl(url) {
+const guideUrl = (roomId, file) => '/api/rooms' + roomPath(roomId) + '/guides?file=' + encodeURIComponent(file);
+// Message text is untrusted. Admit only HTTP(S) and the two exact guide IDs.
+// Markdown images are labels, not automatic requests.
+function chatUrl(url, key) {
+  if (key !== 'href') return '';
+  if (findGuide(url)) return url;
   try {
     const parsed = new URL(url);
     return ['http:', 'https:'].includes(parsed.protocol) ? parsed.href : '';
   } catch { return ''; }
 }
-const markdownComponents = {
-  a: ({href, children}) => href ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> : <span>{children}</span>,
-  img: ({alt}) => <span className="md-image-label">[图片{alt ? '：' + alt : ''}]</span>
-};
-const MarkdownBody = React.memo(function MarkdownBody({text}) {
-  return <div className="body markdown-body"><Markdown skipHtml urlTransform={chatUrl} components={markdownComponents}>{text}</Markdown></div>;
+const MarkdownBody = React.memo(function MarkdownBody({text, roomId, openGuide}) {
+  const components = useMemo(() => ({
+    a: ({href, children}) => {
+      const guide = findGuide(href);
+      if (guide) return <a className="guide-link" href={guideUrl(roomId, guide.file)} onClick={event => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !openGuide) return;
+        event.preventDefault();
+        openGuide(guide.file);
+      }}><FileText size={14} aria-hidden="true"/>{children}</a>;
+      return href ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> : <span>{children}</span>;
+    },
+    img: ({alt}) => <span className="md-image-label">[图片{alt ? '：' + alt : ''}]</span>
+  }), [roomId, openGuide]);
+  return <div className="body markdown-body"><Markdown skipHtml urlTransform={chatUrl} components={components}>{text}</Markdown></div>;
 });
-function MessageBody({message, roomId}) {
-  if (message.kind !== 'welcome') return <>{message.text && <MarkdownBody text={message.text}/>}
+function GuidePreview({roomId, file, close, openGuide}) {
+  const [text, setText] = useState(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const request = new AbortController();
+    fetch(guideUrl(roomId, file), {signal:request.signal})
+      .then(response => {
+        if (!response.ok) throw new Error('读取群文档失败');
+        return response.text();
+      })
+      .then(setText, e => { if (!request.signal.aborted) setError(e.message); });
+    return () => request.abort();
+  }, [roomId, file]);
+  return <Modal title={file} close={close} className="guide-dialog">
+    <div className="guide-content">
+      {error ? <p role="alert" className="error">{error}</p> : text === null ? <p role="status">正在读取…</p> :
+        <MarkdownBody text={text} roomId={roomId} openGuide={openGuide}/>}
+    </div>
+  </Modal>;
+}
+function MessageBody({message, roomId, openGuide}) {
+  // Keep historical welcomes clickable without rewriting the stored history.
+  const text = message.kind === 'welcome' ? message.text
+    .replaceAll('《群指南.md》', guideLink(roomGuide)).replaceAll('《群成员资料.md》', guideLink(memberRoster)) : message.text;
+  return <>{text && <MarkdownBody text={text} roomId={roomId} openGuide={openGuide}/>}
     {message.attachments?.map(file => {
       const href = '/api/rooms' + roomPath(roomId) + '/attachments/' + file.id;
       return <div className="sent-file" key={file.id}><a href={href} download={file.name}>下载 · {file.name}</a>
@@ -106,13 +141,8 @@ function MessageBody({message, roomId}) {
         {(file.type.startsWith('image/') || file.excerpt) && <AttachmentPreview file={file} href={href}/>}
       </div>;
     })}</>;
-  return <div className="body">{message.text.split(/(《群指南\.md》|《群成员资料\.md》)/u).map((part, i) => {
-    if (part !== '《群指南.md》' && part !== '《群成员资料.md》') return part;
-    const file = part.slice(1, -1);
-    return <a key={i} href={'/api/rooms' + roomPath(roomId) + '/guides?file=' + encodeURIComponent(file)} target="_blank" rel="noreferrer">{part}</a>;
-  })}</div>;
 }
-function RoomLog({ room, close }) {
+function RoomLog({ room, close, openGuide }) {
   const [view, setView] = useState('');
   const historyMembers = [...room.members, ...(room.formerMembers || [])];
   const member = historyMembers.find(m => m.kind === 'ai' && 'context:' + (m.logId || m.id) === view);
@@ -137,7 +167,7 @@ function RoomLog({ room, close }) {
       messages.length ? messages.map(m => <section className="log-message" key={m.seq}>
         <div className="log-meta"><strong>#{m.seq}　{m.author === 'system' ? '系统' : m.authorName || (m.author === 'user' ? m.memberId : m.author)}{m.wake_who && ' → ' + recipients(m)}</strong>
           {m.at && <time>{new Date(m.at).toLocaleString('zh-CN')}</time>}</div>
-        <MessageBody message={m} roomId={room.id}/><ContextUsage message={m}/>{m.failed && <small className="error">唤醒失败</small>}
+        <MessageBody message={m} roomId={room.id} openGuide={openGuide}/><ContextUsage message={m}/>{m.failed && <small className="error">唤醒失败</small>}
       </section>) : <p className="hint">{author ? '暂无该成员的发言' : '暂无群消息'}</p>}</div>
   </Modal>;
 }
@@ -348,6 +378,7 @@ function Manage({ room, member, close, save, remove }) {
 
 function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   const [room, setRoom] = useState(null);
+  const [guide, setGuide] = useState(null);
   const [error, setError] = useState('');
   const [draft, setDraft] = useState('');
   const [files,setFiles] = useState([]);
@@ -455,10 +486,10 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
           <div className="art-lines"/><div className="art-main"><Code2 size={33}/></div><div className="art-review"><Check size={22}/></div>
         </div><h2>{ai.length ? '从一次点名开始' : '群聊已就绪'}</h2><p>{ai.length ? '选择一位成员，发起这个群的第一条任务。' : '可以直接发送消息，也可以添加 AI 成员一起协作。'}</p>
           <div className="starters">{!ai.length && <button onClick={() => setPanel('add')}><Plus size={15}/>添加首位 AI 成员</button>}{ai.slice(0, 2).map(m => <button key={m.id} onClick={() => mention(m)}><AtSign size={15}/>{m.id}</button>)}</div></div>}
-        {room.messages.map(m => m.author === 'system' ? <div className="notice" key={m.seq}>{m.text}</div> :
+        {room.messages.map(m => m.author === 'system' ? <div className="notice" key={m.seq}><MessageBody message={m} roomId={room.id} openGuide={setGuide}/></div> :
           <article key={m.seq}><Avatar user={m.author === 'user'} index={room.members.findIndex(x => x.id === m.memberId)}/>
             <div className="entry"><div className="by"><strong>{m.author === 'user' ? '你' : m.author}</strong><time>{new Date(m.at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}</time></div>
-              <MessageBody message={m} roomId={room.id}/>{m.wake_who && <small className="handoff">{recipients(m)}</small>}<ContextUsage message={m}/>{m.failed && <small className="error">唤醒失败</small>}</div>
+              <MessageBody message={m} roomId={room.id} openGuide={setGuide}/>{m.wake_who && <small className="handoff">{recipients(m)}</small>}<ContextUsage message={m}/>{m.failed && <small className="error">唤醒失败</small>}</div>
           </article>)}
         {!ai.length && room.messages.length > 0 && <button onClick={() => setPanel('add')}><Plus size={15}/>添加首位 AI 成员</button>}
         {running && <p className="activity">{room.target} {room.deliverAt ? '等待投递（3 秒）' : '正在回复…'}</p>}
@@ -508,9 +539,10 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
     {panel === 'add' && <Setup type="member" agents={agents} cwd={room.cwd} defaultPermission={room.defaultPermission} close={() => setPanel('')} save={async values => updated(await api(roomPath(id) + '/members', values))}/>}
     {editingMember && <Setup type="model" agents={agents} member={editingMember} close={() => setPanel('')} save={async values =>
       updated(await api(roomPath(id) + '/members/' + encodeURIComponent(editingMember.id) + '/model', values))}/>}
-    {panel === 'log' && <RoomLog room={room} close={() => setPanel('')}/>}
+    {panel === 'log' && <RoomLog room={room} close={() => setPanel('')} openGuide={setGuide}/>}
     {panel === 'roster' && <Modal title="群聊信息" close={() => setPanel('')}>{roster}</Modal>}
     {panel === 'mention' && <Modal title="点名成员" close={() => setPanel('')}><button className="member" onClick={() => mention({id:broadcastId})}><UsersRound size={18}/><strong>{broadcastLabel}</strong></button>{members.map((m,i) => <button className="member" key={m.id} onClick={() => mention(m)}><Avatar index={i} user={m.kind === 'human'}/><span><strong>{m.id}{m.id === '全体成员' && '（个人）'}</strong><small>{m.role}</small></span></button>)}</Modal>}
+    {guide && <GuidePreview key={guide} roomId={room.id} file={guide} close={() => setGuide(null)} openGuide={setGuide}/>}
   </div>;
 }
 

@@ -29,7 +29,7 @@ test('create a room, persist a note, add a member and mention them on mobile', a
     `import { start } from ${JSON.stringify(new URL('../server/main.js', import.meta.url).href)};`,
     "start(async (member, prompt) => {",
     "  const done = prompt.includes('确认验收');",
-    "  const answer = { text: done ? '已完成' : '请确认结果', wake_who: done ? null : '用户' };",
+    "  const answer = { text: done ? '已完成' : '请确认结果，参见 [群指南.md](guide:room-guide)。', wake_who: done ? null : '用户' };",
     "  return { sessionId: member.id, context:{used:800,capacity:10000}, answer: JSON.stringify(answer) };",
     "});"
   ].join('\n')], {
@@ -103,9 +103,11 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await page.getByRole('dialog').getByRole('button', { name: '添加成员' }).click();
   const welcome = page.locator('article').filter({hasText:'欢迎新成员「测试」'});
   await expect(welcome.locator('.by strong')).toHaveText('群管家');
-  const [doc] = await Promise.all([page.waitForEvent('popup'), welcome.getByRole('link', {name:'《群成员资料.md》'}).click()]);
-  await expect(doc.locator('body')).toContainText('测试（AI）：验证边界条件');
-  await doc.close();
+  await welcome.getByRole('link', {name:'群成员资料.md',exact:true}).click();
+  const doc = page.getByRole('dialog', {name:'群成员资料.md'});
+  await expect(doc.locator('.markdown-body h1')).toHaveText('群成员资料');
+  await expect(doc.locator('.markdown-body li').filter({hasText:'测试（AI）：验证边界条件'})).toBeVisible();
+  await doc.getByRole('button', {name:'关闭'}).click();
   await page.getByRole('button', { name: '测试的资料' }).click();
   const profile = page.getByRole('dialog', { name: '成员资料' });
   await expect(profile.getByText(memberDirectory, { exact: true })).toBeVisible();
@@ -143,6 +145,10 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await expect(page.locator('article').filter({hasText:'请核对'}).locator('.body')).toHaveText('请核对');
   await expect(page.locator('article').filter({hasText:'请核对'}).locator('.handoff')).toHaveText('@测试');
   await expect(page.getByRole('status')).toContainText('测试 点名了你', {timeout:10000});
+  const reply = page.locator('article').filter({hasText:'请确认结果'});
+  await reply.getByRole('link', {name:'群指南.md',exact:true}).click();
+  await expect(page.getByRole('dialog', {name:'群指南.md'}).locator('.markdown-body h1')).toHaveText('群指南');
+  await page.keyboard.press('Escape');
   await page.reload();
   await expect(page.getByRole('status')).toContainText('测试 点名了你');
   await page.getByLabel('群消息').fill('确认验收');
@@ -155,6 +161,10 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   const log = page.getByRole('dialog', {name:'群聊日志'});
   await expect(log.getByText('验收记录', {exact:true})).toBeVisible();
   await expect(log.getByText('已完成', {exact:true})).toBeVisible();
+  await log.locator('.log-message').filter({hasText:'请确认结果'}).getByRole('link',{name:'群指南.md',exact:true}).click();
+  await expect(page.getByRole('dialog',{name:'群指南.md'}).locator('.markdown-body')).toContainText('正文与文档链接');
+  await page.keyboard.press('Escape');
+  await expect(log).toBeVisible();
   await log.getByLabel('日志视图').selectOption({label:'测试 · 成员上下文'});
   const firstReply = log.locator('summary').filter({hasText:'群聊回复'}).first();
   await firstReply.click();

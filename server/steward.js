@@ -1,9 +1,10 @@
 import { lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
+import { roomGuide, memberRoster, markdownContract } from '../shared/guide-links.js';
 
-export const guideFile = '群指南.md';
-export const rosterFile = '群成员资料.md';
+export const guideFile = roomGuide.file;
+export const rosterFile = memberRoster.file;
 export const steward = room => room.members.find(m => m.kind === 'bot');
 export const stewardRole = '维护群指南和群成员资料，欢迎新成员，公告群名变更以及成员移除、改名和职责变更。';
 const retiredQueryTip = '也可唤醒下方群资料中列出的群管家，正文填“群资料”或“成员名单”。管家会公开答复并唤醒提问者。';
@@ -24,7 +25,7 @@ function contents(room, file, previous) {
   // This sentence was originally written outside the generated section.
   if (file === guideFile && previous) previous = previous.replace(retiredQueryTip, '');
   const data = file === guideFile
-    ? ['## 群资料', '', '群名：' + room.name,
+    ? ['## 群资料', '', '群名：' + room.name, '', '## 正文与文档链接', '', markdownContract,
       '', '## 工作目录', '', '主要工作目录是 ' + room.cwd + '。用户和全体成员在这里共同处理项目文件。',
       '', '每位成员都有自己的第二工作目录，可以用来存放与项目无关的临时文件。',
       ...(bot.secondWorkspace ? ['各成员的第二工作目录都在 ' + dirname(bot.secondWorkspace) + ' 下，文件夹名就是成员名。'] : []),
