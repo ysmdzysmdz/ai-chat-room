@@ -19,13 +19,13 @@ function json(res, status, value) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(value));
 }
-async function body(req) {
+async function body(req, limit = 160000) {
   if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new Error('请求应为 JSON');
   const parts = [];
   let bytes = 0;
   for await (const part of req) {
     bytes += part.length;
-    if (bytes > 160000) throw new Error('请求过大');
+    if (bytes > limit) throw new Error('请求过大');
     parts.push(part);
   }
   return JSON.parse(Buffer.concat(parts).toString('utf8'));
@@ -46,6 +46,16 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { rooms: store.all().map(({id, name}) => ({id, name})), cwd: process.cwd(), defaults: [], agents: agentCatalog() });
     }
     if (path === '/api/rooms' && req.method === 'POST') return json(res, 201, store.create(await body(req)));
+    const attachment = path.match(/^\/api\/rooms\/by-name\/([^/]+)\/attachments\/([a-f0-9-]{36})$/);
+    if (attachment && req.method === 'GET') {
+      const file = store.db.prepare('SELECT name,type,bytes FROM attachments WHERE roomId = ? AND id = ?').get(decodeURIComponent(attachment[1]),attachment[2]);
+      if (!file) return json(res,404,{error:'附件不存在'});
+      const preview = new URL(req.url,'http://' + host).searchParams.has('preview') && file.type.startsWith('image/');
+      res.writeHead(200,{'Content-Type': preview ? file.type : 'application/octet-stream',
+        'Content-Disposition': (preview ? 'inline' : 'attachment') + "; filename*=UTF-8''" + encodeURIComponent(file.name).replace(/['()*]/g,c => '%' + c.charCodeAt(0).toString(16)),
+        'Content-Security-Policy': "default-src 'none'; sandbox", 'X-Content-Type-Options':'nosniff', 'Cross-Origin-Resource-Policy':'same-origin','Cache-Control':'no-store'});
+      return res.end(file.bytes);
+    }
     const profile = path.match(/^\/api\/rooms\/by-name\/([^/]+)\/members\/([^/]+)$/);
     if (profile && ['PATCH','DELETE'].includes(req.method)) {
       const values = await body(req);
@@ -75,7 +85,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, store.calls(id, memberId));
       }
       if (req.method === 'POST') {
-        const input = await body(req);
+        const input = await body(req, action === 'messages' ? 14*1024*1024 : 160000);
         if (action === 'report') return json(res, 200, await runtimeReport(store, id, input.member, input.live === true));
         if (action === 'messages') return json(res, 202, store.post(id, input));
         if (action === 'members') return json(res, 201, store.addMember(id, input));

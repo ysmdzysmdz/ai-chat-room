@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { maxFiles, maxFileBytes, maxTotalBytes, attachmentLimitHint } from '../shared/attachments.js';
 import { parseMentions } from '../shared/mentions.js';
 import {defaultSandbox, sandboxModes} from '../shared/permissions.js';
 import { AtSign, Check, ChevronRight, Code2, Folder, Hash, Layers2, Menu, MessageSquare, MessagesSquare, Plus, ScanLine, Send, SquareTerminal, UserRound, UsersRound, X } from 'lucide-react';
@@ -66,8 +67,29 @@ function recipients(message) {
   const ids = Array.isArray(message.wake_who) ? message.wake_who : [message.wake_who];
   return ids.map(id => '@' + id).join(' ');
 }
+function AttachmentPreview({file,href}) {
+  const [open,setOpen] = useState(false);
+  return <><button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? '收起预览' : '预览'}</button>
+    {open && (file.type.startsWith('image/') ? <img src={href+'?preview=1'} alt={file.name}/> :
+      <pre aria-label="文本摘录">{file.excerpt}</pre>)}</>;
+}
+function encodeFile(file) {
+  return new Promise((resolve,reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve({name:file.name,data:reader.result.split(',')[1]});
+    reader.onerror = () => reject(new Error('无法读取文件：' + file.name));
+    reader.readAsDataURL(file);
+  });
+}
 function MessageBody({message, roomId}) {
-  if (message.kind !== 'welcome') return <div className="body">{message.text}</div>;
+  if (message.kind !== 'welcome') return <>{message.text && <div className="body">{message.text}</div>}
+    {message.attachments?.map(file => {
+      const href = '/api/rooms' + roomPath(roomId) + '/attachments/' + file.id;
+      return <div className="sent-file" key={file.id}><a href={href} download={file.name}>下载 · {file.name}</a>
+        <small>{Math.ceil(file.size / 1024)} KiB</small>
+        {(file.type.startsWith('image/') || file.excerpt) && <AttachmentPreview file={file} href={href}/>}
+      </div>;
+    })}</>;
   return <div className="body">{message.text.split(/(《群指南\.md》|《群成员资料\.md》)/u).map((part, i) => {
     if (part !== '《群指南.md》' && part !== '《群成员资料.md》') return part;
     const file = part.slice(1, -1);
@@ -75,22 +97,32 @@ function MessageBody({message, roomId}) {
   })}</div>;
 }
 function RoomLog({ room, close }) {
-  const [memberId, setMemberId] = useState('');
+  const [view, setView] = useState('');
   const historyMembers = [...room.members, ...(room.formerMembers || [])];
-  const member = historyMembers.find(m => (m.logId || m.id) === memberId);
+  const member = historyMembers.find(m => m.kind === 'ai' && 'context:' + (m.logId || m.id) === view);
+  const authors = ['bot', 'human'].map(kind => room.members.find(m => m.kind === kind)).filter(Boolean);
+  const author = authors.find(m => 'author:' + m.kind === view);
+  const messages = !author ? room.messages : room.messages.filter(m => {
+    // Steward announcements keep their kind even after a display-name change.
+    if (['welcome', 'member-change', 'room-rename'].includes(m.kind)) return author.kind === 'bot';
+    if (author.kind === 'human') return m.author === 'user';
+    return m.author === author.id && m.author !== 'system' && m.author !== 'user' && !Object.hasOwn(m, 'context');
+  });
 
   return <Modal title="群聊日志" close={close} className="log-dialog">
-    <select aria-label="日志视图" value={memberId} onChange={e => setMemberId(e.target.value)}>
+    <select aria-label="日志视图" value={view} onChange={e => setView(e.target.value)}>
       <option value="">完整聊天记录（{room.messages.length}）</option>
       <optgroup label="成员实际上下文">{historyMembers.filter(m => m.kind === 'ai').map(m =>
-        <option key={m.logId || m.id} value={m.logId || m.id}>{m.id}{m.logId ? '（已移除）' : ''} · 成员上下文</option>)}</optgroup>
+        <option key={m.logId || m.id} value={'context:' + (m.logId || m.id)}>{m.id}{m.logId ? '（已移除）' : ''} · 成员上下文</option>)}</optgroup>
+      <optgroup label="成员发言记录">{authors.map(m =>
+        <option key={m.kind} value={'author:' + m.kind}>{m.id} · 聊天记录</option>)}</optgroup>
     </select>
-    <div className="log-content" key={memberId}>{member ? <MemberContext roomId={room.id} member={member}/> :
-      room.messages.length ? room.messages.map(m => <section className="log-message" key={m.seq}>
+    <div className="log-content" key={view}>{member ? <MemberContext roomId={room.id} member={member}/> :
+      messages.length ? messages.map(m => <section className="log-message" key={m.seq}>
         <div className="log-meta"><strong>#{m.seq}　{m.author === 'system' ? '系统' : m.authorName || (m.author === 'user' ? m.memberId : m.author)}{m.wake_who && ' → ' + recipients(m)}</strong>
           {m.at && <time>{new Date(m.at).toLocaleString('zh-CN')}</time>}</div>
         <MessageBody message={m} roomId={room.id}/><ContextUsage message={m}/>{m.failed && <small className="error">唤醒失败</small>}
-      </section>) : <p className="hint">暂无群消息</p>}</div>
+      </section>) : <p className="hint">{author ? '暂无该成员的发言' : '暂无群消息'}</p>}</div>
   </Modal>;
 }
 function DirectoryPicker({ cwd, close, select }) {
@@ -254,7 +286,7 @@ function RoomSettings({room, close, save, openReport}) {
     catch (e) { setError(e.message); setBusy(false); }
   }
   return <Modal title="群聊设置" close={close}>
-    <button type="button" onClick={openReport}>系统运行报告</button>
+    <button type="button" className="report-trigger" onClick={openReport}><SquareTerminal size={16} aria-hidden="true"/>系统运行报告</button>
     <form onSubmit={submit}>
       <PermissionSelect label="成员默认权限" name="defaultPermission" value={room.defaultPermission}/>
       <p className="hint">添加新成员时预选此权限，可为每位新成员单独选择。</p>
@@ -302,6 +334,22 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   const [room, setRoom] = useState(null);
   const [error, setError] = useState('');
   const [draft, setDraft] = useState('');
+  const [files,setFiles] = useState([]);
+  const fileInput = useRef(null);
+  function stageFiles(added) {
+    if (!added.length || busy) return;
+    const next = [...files,...added];
+    if (next.length > maxFiles || next.some(f => f.size > maxFileBytes) || next.reduce((n,f) => n+f.size,0) > maxTotalBytes) {
+      setError(attachmentLimitHint); return;
+    }
+    setFiles(next); setError('');
+  }
+  function pasteFiles(event) {
+    const clipboard = event.clipboardData;
+    const pasted = clipboard.files.length ? Array.from(clipboard.files) :
+      Array.from(clipboard.items).filter(item => item.kind === 'file').map(item => item.getAsFile()).filter(Boolean);
+    if (pasted.length) { event.preventDefault(); stageFiles(pasted); }
+  }
   const [busy, setBusy] = useState(false);
   const [panel, setPanel] = useState('');
   const [finishReply, setFinishReply] = useState(false);
@@ -345,17 +393,18 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
     catch (e) { setError(e.message); } finally { setBusy(false); }
   }
   async function send(retry = false) {
-    if (busy || room.status === 'running' || (!retry && !draft.trim())) return;
+    if (busy || room.status === 'running' || (!retry && !draft.trim() && !files.length)) return;
     setBusy(true); setError('');
     try {
       const message = {};
       if (!retry) {
         const parsed = parseMentions(draft.trim(), room.members);
         message.text = parsed.text;
+        if (files.length) message.attachments = await Promise.all(files.map(encodeFile));
         if (parsed.wake_who || finishReply) message.wake_who = parsed.wake_who;
       }
       updated(await api(roomPath(id) + (retry ? '/retry' : '/messages'), message));
-      if (!retry) { setDraft(''); setCompletion(null); setFinishReply(false); }
+      if (!retry) { setFiles([]); setDraft(''); setCompletion(null); setFinishReply(false); }
     } catch (e) { setError(e.message); } finally { setBusy(false); }
   }
   if (!room) return <main className="loading">{error || '正在打开群聊…'}</main>;
@@ -368,14 +417,15 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   const editingMember = ai.find(m => 'model-' + m.id === panel);
   const memberLabel = m => m.kind === 'human' ? '你 · 真人成员' : m.kind === 'bot' ? '群管家 · 本地脚本' :
     (agents.find(a => a.id === m.provider)?.name || m.provider) + ' · ' + (m.model || '默认模型');
-  const roster = <><div className="section-title"><h3>群成员 <small>{room.members.length}</small></h3>
+  const roster = <>
+    <div className="room-buttons"><button className="log-open" onClick={() => setPanel('manage')}>群聊资料</button>
+      <button className="log-open" onClick={() => setPanel('settings')}>群聊设置</button></div>
+    <div className="section-title"><h3>群成员 <small>{room.members.length}</small></h3>
     <button className="icon" disabled={running} onClick={() => setPanel('add')} aria-label="添加成员"><Plus size={17}/></button></div>
     {members.map((m, i) => <div className="member-row" key={m.id}><button className="member" onClick={() => mention(m)} title={'点名' + m.id}>
       <Avatar index={i} user={m.kind === 'human'}/><span><strong>{m.id}</strong><small>{memberLabel(m)}</small></span></button>
       <button className="model-edit" aria-label={m.id + '的资料'} onClick={() => setPanel('profile-' + m.id)}>资料</button>
       {m.kind === 'ai' && <button className="model-edit" disabled={running} aria-label={'修改' + m.id + '的模型'} onClick={() => setPanel('model-' + m.id)}>模型</button>}</div>)}
-    <div className="room-buttons"><button className="log-open" onClick={() => setPanel('manage')}>群聊资料</button>
-      <button className="log-open" onClick={() => setPanel('settings')}>群聊设置</button></div>
     <div className="room-info"><h3>工作目录</h3><p><Folder size={15}/><code>{room.cwd}</code></p></div></>;
   return <div className="workspace">
     <header><div className="crumb"><button className="icon mobile-nav" aria-label="选择群聊" onClick={onMenu}><Menu size={20}/></button><Layers2 size={17}/> 工作台 <ChevronRight size={14}/> <b>{room.name}</b></div>
@@ -406,7 +456,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
         <div className="composer">{completion && <div className="mention-popup" role="listbox" aria-label="点名候选">
           {options.length ? options.map((m,i) => <button role="option" aria-selected={choice === i} key={m.id}
             onMouseDown={e => e.preventDefault()} onClick={() => mention(m)}>{m.id === '@all' ? '@all' : '@' + m.id} {m.id === '@all' && '· 全体成员'}</button>) : <small>没有匹配的成员</small>}</div>}<textarea ref={input} aria-label="群消息" value={draft} rows="2" maxLength={24000}
-          onChange={e => { setDraft(e.target.value); detectMention(e.target); }} onClick={e => detectMention(e.target)} onBlur={() => setCompletion(null)} placeholder="输入消息，或 @成员 分配任务…"
+          onPaste={pasteFiles} readOnly={busy} onChange={e => { setDraft(e.target.value); detectMention(e.target); }} onClick={e => detectMention(e.target)} onBlur={() => setCompletion(null)} placeholder="输入消息，或 @成员 分配任务…"
           onKeyUp={e => { if (['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) detectMention(e.target); }}
           onKeyDown={e => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -418,8 +468,15 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
               return;
             }
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); } }}/>
-          <div className="compose-tools"><button className="mention" onClick={() => setPanel('mention')}><AtSign size={16}/> 点名成员</button>
-            <button className="primary" onClick={() => send()} disabled={busy || running || !draft.trim()}><Send size={15}/>发送</button></div></div>
+          {files.length > 0 && <div className="staged-files" aria-label="待发送附件">{files.map((file,i) =>
+            <span key={i}>{file.name}<button type="button" disabled={busy} aria-label={'移除 '+file.name} onClick={() => setFiles(files.filter((_,j) => j !== i))}><X size={14}/></button></span>)}</div>}
+          <input type="file" aria-label="选择附件" ref={fileInput} hidden multiple onChange={e => {stageFiles(Array.from(e.target.files)); e.target.value='';}}/>
+          <div className="compose-tools"><div className="compose-actions"><div className="file-tool" onBlur={e => {if (!e.currentTarget.contains(e.relatedTarget) && panel === 'files') setPanel('');}}
+            onKeyDown={e => {if(e.key === 'Escape') {setPanel(''); e.currentTarget.querySelector('button').focus();}}}>
+            <button type="button" disabled={busy} className="icon" aria-label="附件操作" aria-expanded={panel === 'files'}
+              onClick={() => setPanel(panel === 'files' ? '' : 'files')}><Plus size={18}/></button>
+            {panel === 'files' && <button className="file-option" onClick={() => {setPanel(''); fileInput.current.click();}}>添加文件</button>}</div><button className="mention" onClick={() => setPanel('mention')}><AtSign size={16}/> 点名成员</button></div>
+            <button className="primary" onClick={() => send()} disabled={busy || running || (!draft.trim() && !files.length)}><Send size={15}/>发送</button></div></div>
         <div className="keys">Enter 发送 <span>·</span> Shift + Enter 换行</div></div>
     </main><aside className="details">{roster}</aside></div>
     {panel === 'report' && <RuntimeReport room={room} close={() => setPanel('settings')}/>}

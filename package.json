@@ -12,6 +12,7 @@
     "prestart": "npm run build",
     "test": "node --test test/rooms.test.js",
     "test:web": "npm run build && node --test test/web.test.js",
+    "test:attachments": "npm run build && node --test test/attachments.test.js",
     "test:codex": "node test/live.js"
   },
   "dependencies": {

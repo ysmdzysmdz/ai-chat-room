@@ -7,6 +7,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, expect } from '@playwright/test';
 
+async function expectRoomActionsAboveMembers(container) {
+  const heading = container.getByRole('heading', {name:/^群成员/});
+  await expect(heading).toBeVisible();
+  const headingBox = await heading.boundingBox();
+  for (const name of ['群聊资料', '群聊设置']) {
+    const button = container.getByRole('button', {name, exact:true});
+    await expect(button).toBeVisible();
+    const box = await button.boundingBox();
+    assert.ok(box.y + box.height <= headingBox.y, name + ' should appear above 群成员');
+  }
+}
+
 test('create a room, persist a note, add a member and mention them on mobile', async t => {
   const data = await mkdtemp(join(tmpdir(), 'ai-chat-web-'));
   const roomDirectory = join(data, '群聊 项目');
@@ -63,6 +75,7 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await expect(page.getByText('验收记录', { exact:true })).toBeVisible();
   await page.reload();
   await expect(page.getByText('验收记录', { exact:true })).toBeVisible();
+  await expectRoomActionsAboveMembers(page.locator('aside.details'));
   await page.getByRole('button', {name:'群聊设置'}).click();
   await expect(page.getByLabel('成员默认权限')).toHaveValue('workspace-write');
   await page.getByLabel('成员默认权限').selectOption('read-only');
@@ -103,6 +116,7 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await profile.getByRole('button', { name: '关闭' }).click();
   await page.setViewportSize({ width:390, height:844 });
   await page.getByRole('button', { name: '查看群成员' }).click();
+  await expectRoomActionsAboveMembers(page.getByRole('dialog', {name:'群聊信息'}));
   await page.getByRole('button', {name:'修改测试的模型'}).click();
   await expect(page.getByLabel('模型', {exact:true})).toHaveValue('model-before');
   await page.getByLabel('模型', {exact:true}).selectOption('@custom');
