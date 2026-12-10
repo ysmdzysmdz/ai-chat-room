@@ -62,6 +62,32 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { rooms: store.all().map(({id, name}) => ({id, name})), cwd: process.cwd(), defaults: [], agents: agentCatalog() });
     }
     if (path === '/api/rooms' && req.method === 'POST') return json(res, 201, store.create(await body(req)));
+    const previewRoute = path.match(/^\/api\/rooms\/by-name\/([^/]+)\/preview$/);
+    if (previewRoute && req.method === 'GET') {
+      const id = decodeURIComponent(previewRoute[1]);
+      store.get(id);
+      res.writeHead(200, {'Content-Type':'text/event-stream', 'Cache-Control':'no-store'});
+      let timer, blocked = false, dirty = false;
+      function send() {
+        timer = undefined;
+        dirty = false;
+        blocked = !res.write('data: ' + JSON.stringify(store.previews.get(id) ?? null) + '\n\n');
+      }
+      function schedule() {
+        dirty = true;
+        if (!blocked && !timer) timer = setTimeout(send,60);
+      }
+      function drain() { blocked = false; if (dirty) schedule(); }
+      store.previewEvents.on('preview:'+id,schedule);
+      res.on('drain',drain);
+      res.on('close',() => {
+        clearTimeout(timer);
+        store.previewEvents.off('preview:'+id,schedule);
+        res.off('drain',drain);
+      });
+      send();
+      return;
+    }
     const attachment = path.match(/^\/api\/rooms\/by-name\/([^/]+)\/attachments\/([a-f0-9-]{36})$/);
     if (attachment && req.method === 'GET') {
       const file = store.db.prepare('SELECT name,type,bytes FROM attachments WHERE roomId = ? AND id = ?').get(decodeURIComponent(attachment[1]),attachment[2]);
@@ -84,12 +110,15 @@ const server = http.createServer(async (req, res) => {
       if(!member) return json(res,404,{error:'AI 成员不存在'});
       return json(res,200,{context:await agentRegistry.getContext(member)});
     }
+    const resetRoute = path.match(/^\/api\/rooms\/by-name\/([^/]+)\/members\/([^/]+)\/reset$/);
+    if (resetRoute && req.method === 'POST')
+      return json(res, 200, store.resetMember(decodeURIComponent(resetRoute[1]), decodeURIComponent(resetRoute[2]), await body(req)));
     const modelRoute = path.match(/^\/api\/rooms\/by-name\/([^/]+)\/members\/([^/]+)\/model$/);
     if (modelRoute && req.method === 'POST') {
       const input = await body(req);
       return json(res, 200, store.setModel(decodeURIComponent(modelRoute[1]), decodeURIComponent(modelRoute[2]), input.model, input.effort));
     }
-    const route = path.match(/^\/api\/rooms\/by-name\/([^/]+)(?:\/(messages|members|retry|pause|calls|guides|files|report|settings))?$/);
+    const route = path.match(/^\/api\/rooms\/by-name\/([^/]+)(?:\/(uploads|messages|members|retry|pause|calls|guides|files|report|settings))?$/);
     if (route) {
       const id = decodeURIComponent(route[1]);
       const action = route[2];
@@ -111,7 +140,8 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, store.calls(id, memberId));
       }
       if (req.method === 'POST') {
-        const input = await body(req, action === 'messages' ? 14*1024*1024 : 160000);
+        const input = await body(req, ['uploads','messages'].includes(action) ? 14*1024*1024 : 160000);
+        if (action === 'uploads') return json(res,201,store.saveAttachments(id,input.attachments));
         if (action === 'report') return json(res, 200, await runtimeReport(store, id, input.member, input.live === true));
         if (action === 'messages') return json(res, 202, store.post(id, input));
         if (action === 'members') return json(res, 201, store.addMember(id, input));
@@ -136,7 +166,7 @@ export function start(run) {
   server.listen(port, '127.0.0.1', () => {
     port = server.address().port;
     mkdirSync(data, { recursive: true });
-    store = new Rooms(join(data, 'named-rooms.sqlite'), run);
+    store = new Rooms(join(data, 'named-rooms.sqlite'), run, undefined, undefined, agentRegistry, 'http://127.0.0.1:'+port);
     if (!store.db.prepare('PRAGMA user_version').get().user_version) {
       if (!store.all().length) store.create({ name: '项目协作', cwd: process.cwd() });
       store.db.exec('PRAGMA user_version = 1');

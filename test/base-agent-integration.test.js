@@ -1,3 +1,6 @@
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createAgentRegistry} from '../server/agents.js';
@@ -21,8 +24,9 @@ test('mixed adapters keep their member sessions, native image ability and deleti
     }
   });
   const registry=createAgentRegistry([adapter('vision',true),adapter('reader',false)]);
-  const roomStore=new Rooms(':memory:',undefined,0,undefined,registry);
-  t.after(()=>roomStore.db.close());
+  const folder=mkdtempSync(join(tmpdir(),'mixed-links-'));
+  const roomStore=new Rooms(join(folder,'rooms.sqlite'),undefined,0,undefined,registry);
+  t.after(()=>{roomStore.db.close(); rmSync(folder,{recursive:true,force:true});});
   const room=roomStore.create({name:'混合群',cwd:process.cwd(),
     members:[{name:'看图',provider:'vision'},{name:'读文',provider:'reader'}]});
   async function send(id,text,wake_who,attachments) {
@@ -32,10 +36,11 @@ test('mixed adapters keep their member sessions, native image ability and deleti
   }
   const first=await send(room.id,'请分别看看','@all',[{name:'示例.png',data:picture}]);
   assert.equal(first.status,'idle');
-  assert.deepEqual(runs.slice(0,2).map(r=>[r.id,r.session,r.images]),[['vision',null,1],['reader',null,0]]);
-  assert.match(runs[0].prompt,/"imageNumber":1/);
-  assert.match(runs[1].prompt,/"imageNotAttached":true/);
-  assert.doesNotMatch(runs[1].prompt,/"imageNumber":/);
+  assert.deepEqual(runs.slice(0,2).map(r=>[r.id,r.session,r.images]),[['vision',null,0],['reader',null,0]]);
+  for (const {prompt} of runs.slice(0,2)) {
+    assert.match(prompt,/示例\.png/);
+    assert.doesNotMatch(prompt,/imageNumber|imageNotAttached/);
+  }
   await send(room.id,'只问读文','读文');
   assert.deepEqual(runs.map(r=>[r.id,r.member,r.session]),[
     ['vision','看图',null],['reader','读文',null],['reader','读文','native.7']

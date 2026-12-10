@@ -8,7 +8,7 @@ import {join,isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {chromium,expect} from '@playwright/test';
 
-test('picker JPG and clipboard PNG reach fresh and resumed Codex as native image bytes', {skip:process.platform==='win32' && 'fixture CLI uses POSIX shebang'}, async t=>{
+test('picker JPG and clipboard PNG reach fresh and resumed Codex as Markdown links', {skip:process.platform==='win32' && 'fixture CLI uses POSIX shebang'}, async t=>{
   const dir=await mkdtemp(join(tmpdir(),'room-vision-test-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const bin=join(dir,'mock-codex'), trace=join(dir,'trace.jsonl');
@@ -43,24 +43,28 @@ for(const event of [{type:'thread.started',thread_id:'fixture-session'},{type:'i
     },png);
   }
   const send=async(count)=>{
-    await box.fill('@视觉 有几张图？');
+    await expect(box).toHaveText(/粘贴\.png/);
+    await box.press('Control+Home');
+    await page.keyboard.insertText('@视觉 有几张图？ ');
     await page.getByRole('button',{name:'发送',exact:true}).click();
-    await expect(page.getByText('收到 '+count+' 张',{exact:true})).toBeVisible({timeout:12000});
+    await expect(page.getByText('收到 0 张',{exact:true})).toHaveCount(count===2 ? 1 : 2,{timeout:12000});
   };
   await page.getByRole('button',{name:'附件操作'}).click();
   const chooser=page.waitForEvent('filechooser');
   await page.getByRole('button',{name:'添加文件'}).click();
   await (await chooser).setFiles({name:'picked.jpg',mimeType:'image/jpeg',buffer:Buffer.from(jpg,'base64')});
+  await expect(box).toHaveText(/picked\.jpg/);
   await paste();await send(2);
   await paste();await send(1);
   const [first,resumed]=(await readFile(trace,'utf8')).trim().split('\n').map(s=>JSON.parse(s));
-  assert.deepEqual(first.data,[jpg,png]);assert.deepEqual(resumed.data,[png]);
+  assert.deepEqual(first.data,[]);assert.deepEqual(resumed.data,[]);
   assert.ok(!first.args.includes('resume'));assert.ok(resumed.args.includes('resume'));assert.ok(resumed.args.includes('fixture-session'));
   for(const call of [first,resumed]){
     assert.ok(call.args.includes('read-only')); assert.ok(!call.args.includes('--add-dir'));
     assert.doesNotMatch(call.prompt,/二进制附件仅提供元数据/);
     const rows=JSON.parse(call.prompt.split('如下：\n')[1]);
-    assert.deepEqual(rows.flatMap(m=>m.attachments || []).map(f=>f.imageNumber), call.paths.map((_,i)=>i+1));
+    assert.doesNotMatch(call.prompt,/imageNumber|imageNotAttached/);
+    assert.match(rows.at(-1).text,/粘贴\.png/);
     for(const p of call.paths){assert.ok(isAbsolute(p));assert.ok(!call.prompt.includes(p));await assert.rejects(access(p),{code:'ENOENT'});}
   }
 });

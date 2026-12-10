@@ -1,3 +1,4 @@
+import MarkdownInput from './MarkdownInput.jsx';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import { createRoot } from 'react-dom/client';
@@ -160,11 +161,18 @@ const MarkdownBody = React.memo(function MarkdownBody({text, roomId, openGuide})
   }), [roomId, openGuide]);
   return <div className="body markdown-body"><Markdown skipHtml remarkPlugins={[preservePathPercents]} urlTransform={chatUrl} components={components}>{text}</Markdown></div>;
 });
-function GuidePreview({roomId, file, close, openGuide}) {
+function GuidePreview({roomId, file:initialFile, close}) {
+  const [history,setHistory] = useState([initialFile]);
+  const file = history.at(-1);
+  function openGuide(path) {
+    if (path !== file) setHistory(previous => [...previous,path]);
+  }
   const [preview, setPreview] = useState(null);
   const [error, setError] = useState('');
   useEffect(() => {
     const request = new AbortController();
+    setPreview(null);
+    setError('');
     let imageUrl;
     fetch(previewUrl(roomId, file), {signal:request.signal})
       .then(async response => {
@@ -174,6 +182,9 @@ function GuidePreview({roomId, file, close, openGuide}) {
           if (request.signal.aborted) return;
           imageUrl = URL.createObjectURL(blob);
           setPreview({imageUrl});
+        } else if (response.headers.get('Content-Type')?.startsWith('application/json')) {
+          const directory = await response.json();
+          if (!request.signal.aborted) setPreview(directory);
         } else {
           const text = await response.text();
           if (!request.signal.aborted) setPreview({text});
@@ -188,7 +199,12 @@ function GuidePreview({roomId, file, close, openGuide}) {
   const name = findGuide(file)?.file ?? file.split(/[\\/]/).pop();
   return <Modal title={name} close={close} className="guide-dialog">
     <div className="guide-content">
+      {history.length > 1 && <button onClick={() => setHistory(previous => previous.slice(0,-1))}>返回上一级</button>}
       {error ? <p role="alert" className="error">{error}</p> : !preview ? <p role="status">正在读取…</p> :
+        preview.entries ? <div className="directory-preview">{preview.entries.length ? preview.entries.map(item =>
+          <button key={item.path} onClick={() => openGuide(item.path)}>
+            {item.directory ? <Folder size={18}/> : <FileText size={18}/>} {item.name}
+          </button>) : <p>空文件夹</p>}</div> :
         preview.imageUrl ? <img className="preview-image" src={preview.imageUrl} alt={name}/> :
         /\.(md|markdown)$/i.test(name) ? <MarkdownBody text={preview.text} roomId={roomId} openGuide={openGuide}/> : <pre>{preview.text}</pre>}
     </div>
@@ -310,12 +326,17 @@ function ProviderSettings({agent, close, refresh}) {
 function ProviderForm({mode,preset,root,close,refresh,busy,setBusy}) {
   const builtIn=mode==='preset';
   const [models,setModels]=useState(builtIn?preset.models:[]);
+  const [baseURL,setBaseURL]=useState(builtIn?preset.baseURL:'');
+  const [modelInputs,setModelInputs]=useState({});
+  const configured=builtIn && baseURL===preset.baseURL ? preset.modelInputs ?? {} : {};
+  const displayedInputs=new Map(Object.entries({...configured,...modelInputs}));
   const [message,setMessage]=useState('');
   const [saved,setSaved]=useState(false);
   const form=useRef(null);
   function values() {
     const data=Object.fromEntries(new FormData(form.current));
-    return {...data,mode,models:[...new Set(models.map(id=>id.trim()).filter(Boolean))]};
+    const ids=[...new Set(models.map(id=>id.trim()).filter(Boolean))];
+    return {...data,mode,models:ids,modelInputs:Object.fromEntries(ids.filter(id=>Object.hasOwn(modelInputs,id)).map(id=>[id,modelInputs[id]]))};
   }
   async function perform(save) {
     const data=values();
@@ -344,7 +365,7 @@ function ProviderForm({mode,preset,root,close,refresh,busy,setBusy}) {
         {keyField}
         <small>{preset.hasKey?'已检测到本机认证配置。':'可输入 API 密钥，或在启动环境中设置 OPENCODE_API_KEY。'}</small>
         <details><summary>自定义设置</summary>
-          <label>API 地址<input name="baseURL" type="url" defaultValue={preset.baseURL}/></label>
+          <label>API 地址<input name="baseURL" type="url" value={baseURL} onChange={e=>{setBaseURL(e.target.value);setModelInputs({});}}/></label>
           <label>重试策略<select name="retry" defaultValue={preset.retry}><option value="normal">默认（仅临时错误）</option><option value="always">持续重试直到成功或取消</option></select></label>
         </details>
       </> : <>
@@ -357,7 +378,12 @@ function ProviderForm({mode,preset,root,close,refresh,busy,setBusy}) {
       <div className="provider-catalog"><strong>模型目录</strong><button type="button" onClick={()=>perform(false)}>获取可用模型</button></div>
       {!models.length && <small>可从接口获取模型，或手动添加模型 ID。</small>}
       <div className="provider-models">{models.map((id,i)=><div key={i}><input aria-label={'模型 ID '+(i+1)} value={id}
-        onChange={e=>setModels(models.map((old,k)=>k===i?e.target.value:old))}/><button type="button" aria-label={'移除模型 '+(i+1)} onClick={()=>setModels(models.filter((_,k)=>k!==i))}>移除</button></div>)}</div>
+        onChange={e=>setModels(models.map((old,k)=>k===i?e.target.value:old))}/>
+        <select aria-label={'模型输入能力 '+(i+1)} disabled={!id.trim()}
+          value={displayedInputs.get(id.trim()) ?? 'auto'}
+          onChange={e=>setModelInputs({...modelInputs,[id.trim()]:e.target.value})}>
+          <option value="auto">沿用 DSH 配置</option><option value="text">仅文字</option><option value="image">文字和图片</option>
+        </select><button type="button" aria-label={'移除模型 '+(i+1)} onClick={()=>setModels(models.filter((_,k)=>k!==i))}>移除</button></div>)}</div>
       <button type="button" onClick={()=>setModels([...models,''])}>＋ 添加模型</button>
     </fieldset>
     {message && <p role="status">{message}</p>}
@@ -367,7 +393,9 @@ function ProviderForm({mode,preset,root,close,refresh,busy,setBusy}) {
   </form>;
 }
 
-function Setup({ type, cwd, close, save, agents = [], member, defaultPermission }) {
+function Setup({ type, cwd, close, save, agents = [], member, defaultPermission, messages = [] }) {
+  const [historyMode, setHistoryMode] = useState(type === 'reset' ? 'none' : 'all');
+  const [selectedMessages, setSelectedMessages] = useState([]);
   const group = type === 'room';
   const editing = type === 'model';
   const [provider, setProvider] = useState(member?.provider || 'codex');
@@ -406,17 +434,40 @@ function Setup({ type, cwd, close, save, agents = [], member, defaultPermission 
     event.preventDefault();
     const values = Object.fromEntries(new FormData(event.currentTarget));
     if (!values.role?.trim()) delete values.role;
+    if (type === 'reset') {
+      values.role ??= '';
+      values.model ??= '';
+      values.effort ??= '';
+    }
+    if (type === 'reset' && historyMode === 'all') values.historyMessages = messages.filter(m => m.author !== 'system').map(m => m.seq);
+    if ((type === 'member' || type === 'reset') && historyMode !== 'all')
+      values.historyMessages = historyMode === 'selected' ? selectedMessages : [];
     if (group) values.limit = Number(values.limit);
     setBusy(true);
     try { await save(values); close(); } catch (e) { setError(e.message); setBusy(false); }
   }
-  return <><Modal title={group ? '新建群聊' : editing ? member.id + '的模型设置' : '添加 AI 成员'} close={close}><form onSubmit={submit}>
-    {!editing && <label>{group ? '群聊名称' : '成员名称'}<input name="name" required maxLength={group ? 60 : 30} autoFocus/></label>}
+  return <><Modal title={group ? '新建群聊' : editing ? member.id + '的模型设置' : type === 'reset' ? '重置上下文' : '添加 AI 成员'} close={close}><form onSubmit={submit}>
+    {!editing && <label>{group ? '群聊名称' : '成员名称'}<input name="name" defaultValue={member?.id} required maxLength={group ? 60 : 30} autoFocus/></label>}
     {!group && !editing && <><label>Agent 类型<select name="provider" value={provider} onChange={e => { setProvider(e.target.value); setModel(''); }}>
       {agents.map(a => <option key={a.id} value={a.id} disabled={!a.available}>{a.name}{a.available ? '' : '（尚未接入）'}</option>)}
-    </select></label><label>职责<textarea name="role" maxLength={500} rows="3"/></label></>}
+    </select></label><label>简介<textarea name="role" defaultValue={member?.role} maxLength={500} rows="3"/></label></>}
+    {(type === 'member' || type === 'reset') && <>
+      <label>入群前可见的消息<select value={historyMode} onChange={e => setHistoryMode(e.target.value)}>
+        <option value="all">全部历史消息</option><option value="none">仅入群后的消息</option><option value="selected">选择历史消息</option>
+      </select></label>
+      {historyMode === 'selected' && <fieldset className="history-picker"><legend>勾选要发给成员的历史消息</legend>
+        {messages.filter(m => m.author !== 'system').map(m => <label key={m.seq}>
+          <input type="checkbox" checked={selectedMessages.includes(m.seq)} onChange={e => {
+            const checked = e.target.checked;
+            setSelectedMessages(ids => checked ? [...ids, m.seq] : ids.filter(id => id !== m.seq));
+          }}/>
+          <span>#{m.seq} · {m.memberId ?? m.authorName ?? m.author}　{m.text} {m.attachments?.map(a => a.name).join('、')}</span>
+        </label>)}
+        {!messages.some(m => m.author !== 'system') && <small>暂无历史消息</small>}
+      </fieldset>}
+    </>}
     {!group && !editing && (caps.permissions ? <PermissionSelect label="成员权限" name="permission" value={defaultPermission}/> :
-      <label>运行器未提供权限隔离<select key={provider} name="permission" defaultValue="" required>
+      <label>运行器未提供权限隔离<select key={provider} name="permission" defaultValue={member?.provider === provider ? member.permission : ''} required>
         <option value="" disabled>请选择是否授权，不会沿用群默认权限</option>
         <option value="danger-full-access">明确允许不受限运行</option>
       </select></label>)}
@@ -440,7 +491,7 @@ function Setup({ type, cwd, close, save, agents = [], member, defaultPermission 
     {group && <><label>每轮最多回复数<input name="limit" type="number" min="1" max="30" defaultValue="6"/></label>
       <p className="hint">新群包含你和群管家，可按需添加 AI 成员。</p></>}
     {error && <p role="alert" className="error">{error}</p>}
-    <button className="primary full" disabled={busy}>{group ? '创建群聊' : editing ? '保存模型' : '添加成员'}</button>
+    <button className="primary full" disabled={busy}>{group ? '创建群聊' : editing ? '保存模型' : type === 'reset' ? '确认接替' : '添加成员'}</button>
   </form></Modal>
     {settingsOpen && <ProviderSettings agent={agent} close={()=>setSettingsOpen(false)} refresh={()=>setRevision(n=>n+1)}/>}
     {pickingDirectory && <DirectoryPicker cwd={directory} close={closeDirectoryPicker} select={path => {
@@ -501,7 +552,7 @@ function RoomSettings({room, close, save, openReport}) {
   </Modal>;
 }
 
-function Manage({ room, member, close, save, remove, agents }) {
+function Manage({ room, member, close, save, remove, agents, reset }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -539,7 +590,7 @@ function Manage({ room, member, close, save, remove, agents }) {
   }
   return <Modal title={member ? '成员资料' : '群聊资料'} close={close}><form onSubmit={submit}>
     <label>{member ? '成员名称' : '群聊名称'}<input name="name" defaultValue={item.id} maxLength={member ? 30 : 60} required/></label>
-    {member && <label>职责<textarea name="role" defaultValue={member.role} readOnly={member.kind === 'bot'} maxLength={500}/></label>}
+    {member && <label>简介<textarea name="role" defaultValue={member.role} readOnly={member.kind === 'bot'} maxLength={500}/></label>}
     <dl className="profile-info">
       {member && <><dt>成员类型</dt><dd>{member.provider || (member.kind === 'bot' ? '本地脚本' : '真人')}</dd></>}
       {member?.secondWorkspace && <><dt>第二工作目录</dt><dd>{member.secondWorkspace}</dd></>}
@@ -553,6 +604,7 @@ function Manage({ room, member, close, save, remove, agents }) {
     </dl>
     {error && <p role="alert" className="error">{error}</p>}
     <div className="manage-actions"><button className="primary" disabled={busy}>保存更改</button>
+      {member?.kind === 'ai' && <button type="button" disabled={busy || room.status === 'running'} onClick={reset}>重置上下文</button>}
       {(!member || member.kind === 'ai') && <button className="danger" value="delete" formNoValidate disabled={busy}>{member ? '移除成员' : '删除群聊'}</button>}</div>
   </form></Modal>;
 }
@@ -562,15 +614,30 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   const [guide, setGuide] = useState(null);
   const [error, setError] = useState('');
   const [draft, setDraft] = useState('');
-  const [files,setFiles] = useState([]);
   const fileInput = useRef(null);
-  function stageFiles(added) {
+  async function stageFiles(added) {
     if (!added.length || busy) return;
-    const next = [...files,...added];
+    const next = added;
     if (next.length > maxFiles || next.some(f => f.size > maxFileBytes) || next.reduce((n,f) => n+f.size,0) > maxTotalBytes) {
       setError(attachmentLimitHint); return;
     }
-    setFiles(next); setError('');
+    const start = input.current.selectionStart;
+    const end = input.current.selectionEnd;
+    setBusy(true);
+    try {
+      const attachments = await Promise.all(next.map(encodeFile));
+      const links = await api(roomPath(id)+'/uploads',{attachments});
+      const before = draft.slice(0,start);
+      const after = draft.slice(end);
+      const inserted = (before && !/\s$/.test(before) ? ' ' : '') + links.join('\n') + (after && !/^\s/.test(after) ? ' ' : '');
+      setDraft(before+inserted+after);
+      setCompletion(null);
+      setError('');
+      requestAnimationFrame(() => {
+        input.current?.focus();
+        input.current?.setSelectionRange(start+inserted.length,start+inserted.length);
+      });
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
   }
   function pasteFiles(event) {
     const clipboard = event.clipboardData;
@@ -580,11 +647,37 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   }
   const [busy, setBusy] = useState(false);
   const [panel, setPanel] = useState('');
-  const [finishReply, setFinishReply] = useState(false);
   const [completion, setCompletion] = useState(null);
   const [choice, setChoice] = useState(0);
+  const selectedOption = useRef(null);
+  useEffect(() => {
+    selectedOption.current?.scrollIntoView({block:'nearest', inline:'nearest', container:'nearest'});
+  }, [choice, completion]);
   const input = useRef(null);
   const tail = useRef(null);
+  const followPreview = useRef(true);
+  const [preview,setPreview] = useState(null);
+  const streamMember = room?.status === 'running' && room.members.find(m => m.id === room.target && m.provider === 'dsh')?.id;
+  useEffect(() => {
+    setPreview(null);
+    if (!streamMember) return;
+    const events = new EventSource('/api/rooms' + roomPath(id) + '/preview');
+    let active = true, last = null;
+    events.onmessage = async event => {
+      const next = JSON.parse(event.data);
+      const previous = last;
+      last = next;
+      if (previous && !next) {
+        const version = revision.current;
+        try {
+          const current = await api(roomPath(id));
+          if (active && !last && version === revision.current) setRoom(current);
+        } catch { /* The regular room poll also reconciles completed calls. */ }
+      }
+      if (active && last === next) setPreview(next);
+    };
+    return () => { active = false; events.close(); };
+  },[id,streamMember]);
   const revision = useRef(0);
   useEffect(() => {
     let alive = true, timer;
@@ -600,6 +693,9 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
     return () => { alive = false; clearTimeout(timer); };
   }, [id]);
   useEffect(() => { tail.current?.scrollIntoView({ block: 'nearest' }); }, [room?.messages.length, room?.target]);
+  useEffect(() => {
+    if (preview?.text && followPreview.current) tail.current?.scrollIntoView({block:'nearest'});
+  },[preview]);
   function updated(next) { revision.current++; setRoom(next); }
   function mention(member) {
     const start = completion?.start ?? mentionPrefix(draft, room.members).end;
@@ -623,18 +719,17 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
     catch (e) { setError(e.message); } finally { setBusy(false); }
   }
   async function send(retry = false) {
-    if (busy || room.status === 'running' || (!retry && !draft.trim() && !files.length)) return;
+    if (busy || room.status === 'running' || (!retry && !draft.trim())) return;
     setBusy(true); setError('');
     try {
       const message = {};
       if (!retry) {
         const parsed = parseMentions(draft.trim(), room.members);
-        message.text = parsed.text;
-        if (files.length) message.attachments = await Promise.all(files.map(encodeFile));
-        if (parsed.wake_who || finishReply) message.wake_who = parsed.wake_who;
+        message.text = draft.trim();
+        message.wake_who = parsed.wake_who;
       }
       updated(await api(roomPath(id) + (retry ? '/retry' : '/messages'), message));
-      if (!retry) { setFiles([]); setDraft(''); setCompletion(null); setFinishReply(false); }
+      if (!retry) { setDraft(''); setCompletion(null); }
     } catch (e) { setError(e.message); } finally { setBusy(false); }
   }
   if (!room) return <main className="loading">{error || '正在打开群聊…'}</main>;
@@ -644,6 +739,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   const profile = members.find(m => panel === 'profile-' + m.id);
   const running = room.status === 'running';
   const ai = room.members.filter(m => m.kind === 'ai');
+  const replacingMember = ai.find(m => panel === 'reset-' + m.id);
   const editingMember = ai.find(m => 'model-' + m.id === panel);
   const memberLabel = m => m.kind === 'human' ? '你 · 真人成员' : m.kind === 'bot' ? '群管家 · 本地脚本' :
     (agents.find(a => a.id === m.provider)?.name || m.provider) + ' · ' + modelLabel(m.provider, m.model);
@@ -664,7 +760,10 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
       <div className="chat-head"><div className="channel-icon"><Hash size={24}/></div><div><h1>{room.name}</h1><p>{room.members.length} 位成员</p></div>
         <button className="log-open" onClick={() => setPanel('log')}>群聊日志</button>
         <button className="icon roster-toggle" aria-label="查看群成员" onClick={() => setPanel('roster')}><UsersRound size={21}/></button></div>
-      <div className={'stream' + (!room.messages.length ? ' empty' : '')} aria-live="polite">
+      <div className={'stream' + (!room.messages.length ? ' empty' : '')} aria-live="polite" onScroll={e => {
+        const el=e.currentTarget;
+        followPreview.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+      }}>
         {!room.messages.length && <div className="welcome"><div className="welcome-art" aria-hidden="true">
           <div className="art-lines"/><div className="art-main"><Code2 size={33}/></div><div className="art-review"><Check size={22}/></div>
         </div><h2>{ai.length ? '从一次点名开始' : '群聊已就绪'}</h2><p>{ai.length ? '选择一位成员，发起这个群的第一条任务。' : '可以直接发送消息，也可以添加 AI 成员一起协作。'}</p>
@@ -675,51 +774,57 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
               <MessageBody message={m} roomId={room.id} openGuide={setGuide}/>{m.wake_who && <small className="handoff">{recipients(m)}</small>}<ContextUsage message={m}/>{m.failed && <small className="error">唤醒失败</small>}</div>
           </article>)}
         {!ai.length && room.messages.length > 0 && <button onClick={() => setPanel('add')}><Plus size={15}/>添加首位 AI 成员</button>}
-        {running && <p className="activity">{room.target} {room.deliverAt ? '等待投递（3 秒）' : '正在回复…'}</p>}
+        {preview?.text && streamMember === preview.member && !room.messages.some(m => m.sourceCallId === preview.callId) ?
+          <article aria-label="回复预览"><Avatar index={room.members.findIndex(m => m.id === preview.member)}/>
+            <div className="entry"><div className="by"><strong>{preview.member}</strong><small>正在回复…</small></div>
+              <div className="body preview-text">{preview.text}</div></div>
+          </article> : running && <p className="activity">{room.target} {room.deliverAt ? '等待投递（3 秒）' : '正在回复…'}</p>}
         <div ref={tail}/>
       </div>
       <div className="compose-area">{error && <p role="alert" className="error">{error}</p>}
-        {room.status === 'waiting' && room.replyTo && <div className="notice"><p role="status">{room.replyTo} 点名了你。直接发送即可回复，也可以点名其他成员。</p>
-          <label className="finish-reply"><input type="checkbox" checked={finishReply} onChange={e => setFinishReply(e.target.checked)}/>未点名时，发到群里并结束本轮</label></div>}
         {running && <button className="resume" title="当前回复会完成；仅暂停后续投递" disabled={busy || room.pausing} onClick={pauseConversation}>{room.pausing ? '本次回复后暂停' : '暂停对话'}</button>}
         {room.status === 'paused' && room.target && <button className="resume" disabled={busy} onClick={() => send(true)}>继续本轮接力</button>}
-        <div className="composer">{completion && <div className="mention-popup" role="listbox" aria-label="点名候选">
-          {options.length ? options.map((m,i) => <button role="option" aria-selected={choice === i} key={m.id}
-            onMouseDown={e => e.preventDefault()} onClick={() => mention(m)}>{m.id === broadcastId ? broadcastLabel : '@' + m.id + (m.id === '全体成员' ? '（个人）' : '')}</button>) : <small>没有匹配的成员</small>}</div>}<textarea ref={input} aria-label="群消息" value={draft} rows="2" maxLength={24000}
-          onPaste={pasteFiles} readOnly={busy} onChange={e => { setDraft(e.target.value); detectMention(e.target); }} onClick={e => detectMention(e.target)} onBlur={() => setCompletion(null)} placeholder="输入消息，或 @成员 分配任务…"
-          onKeyUp={e => { if (['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) detectMention(e.target); }}
+        <div className="composer">
+          {completion && <div className="mention-popup" role="listbox" aria-label="点名候选">
+          {options.length ? options.map((m,i) => <button role="option" aria-selected={choice === i} ref={choice === i ? selectedOption : null} key={m.id}
+            onMouseDown={e => e.preventDefault()} onClick={() => mention(m)}>{m.id === broadcastId ? broadcastLabel : '@' + m.id + (m.id === '全体成员' ? '（个人）' : '')}</button>) : <small>没有匹配的成员</small>}</div>}<MarkdownInput input={input} value={draft} busy={busy}
+          onPaste={pasteFiles} onBlur={() => setCompletion(null)}
+          onLink={href => { if (findGuide(href) || /^(?:[A-Za-z]:[\\/]|\/)/.test(href)) setGuide(href); }}
+          onEdit={(value,selection) => {setDraft(value); detectMention({value,selectionStart:selection.from,selectionEnd:selection.to});}}
           onKeyDown={e => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (busy || e.defaultPrevented) return;
             if (completion && e.key === 'Escape') { setCompletion(null); return; }
             if (completion && options.length && ['ArrowDown','ArrowUp','Tab','Enter'].includes(e.key) && !e.shiftKey) {
-              e.preventDefault();
+              e.preventDefault(); e.stopPropagation();
               if (e.key === 'ArrowDown' || e.key === 'ArrowUp') setChoice((choice + (e.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length);
               else mention(options[choice] || options[0]);
               return;
             }
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); } }}/>
-          {files.length > 0 && <div className="staged-files" aria-label="待发送附件">{files.map((file,i) =>
-            <span key={i}>{file.name}<button type="button" disabled={busy} aria-label={'移除 '+file.name} onClick={() => setFiles(files.filter((_,j) => j !== i))}><X size={14}/></button></span>)}</div>}
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); e.stopPropagation(); send(); } }}/>
           <input type="file" aria-label="选择附件" ref={fileInput} hidden multiple onChange={e => {stageFiles(Array.from(e.target.files)); e.target.value='';}}/>
           <div className="compose-tools"><div className="compose-actions"><div className="file-tool" onBlur={e => {if (!e.currentTarget.contains(e.relatedTarget) && panel === 'files') setPanel('');}}
             onKeyDown={e => {if(e.key === 'Escape') {setPanel(''); e.currentTarget.querySelector('button').focus();}}}>
             <button type="button" disabled={busy} className="icon" aria-label="附件操作" aria-expanded={panel === 'files'}
               onClick={() => setPanel(panel === 'files' ? '' : 'files')}><Plus size={18}/></button>
             {panel === 'files' && <button className="file-option" onClick={() => {setPanel(''); fileInput.current.click();}}>添加文件</button>}</div><button className="mention" onClick={() => setPanel('mention')}><AtSign size={16}/> 点名成员</button></div>
-            <button className="primary" onClick={() => send()} disabled={busy || running || (!draft.trim() && !files.length)}><Send size={15}/>发送</button></div></div>
+            <button className="primary" onClick={() => send()} disabled={busy || running || (!draft.trim())}><Send size={15}/>发送</button></div></div>
         <div className="keys">Enter 发送 <span>·</span> Shift + Enter 换行</div></div>
     </main><aside className="details">{roster}</aside></div>
     {panel === 'report' && <RuntimeReport agents={agents} room={room} close={() => setPanel('settings')}/>}
     {panel === 'settings' && <RoomSettings room={room} openReport={() => setPanel('report')} close={() => setPanel('')}
       save={async values => updated(await api(roomPath(id) + '/settings', values, 'PATCH'))}/>}
-    {(profile || panel === 'manage') && <Manage agents={agents} room={room} member={profile} close={() => setPanel('')} save={async values => {
+    {(profile || panel === 'manage') && <Manage reset={() => setPanel('reset-' + profile.id)} agents={agents} room={room} member={profile} close={() => setPanel('')} save={async values => {
       const next = await api(roomPath(id) + (profile ? '/members/' + encodeURIComponent(profile.id) : ''), values, 'PATCH');
       updated(next); if (!profile) onRename(next);
     }} remove={async (options = {}) => {
       const result = await api(roomPath(id) + (profile ? '/members/' + encodeURIComponent(profile.id) : ''), options, 'DELETE');
       if (profile) updated(result); else onDelete(id);
     }}/>}
-    {panel === 'add' && <Setup type="member" agents={agents} cwd={room.cwd} defaultPermission={room.defaultPermission} close={() => setPanel('')} save={async values => updated(await api(roomPath(id) + '/members', values))}/>}
+    {panel === 'add' && <Setup type="member" messages={room.messages} agents={agents} cwd={room.cwd} defaultPermission={room.defaultPermission} close={() => setPanel('')} save={async values => updated(await api(roomPath(id) + '/members', values))}/>}
+    {replacingMember && <Setup type="reset" agents={agents} member={replacingMember} messages={room.messages}
+      cwd={replacingMember.cwd} defaultPermission={replacingMember.permission} close={() => setPanel('')} save={async values =>
+        updated(await api(roomPath(id) + '/members/' + encodeURIComponent(replacingMember.id) + '/reset', values))}/>}
     {editingMember && <Setup type="model" agents={agents} member={editingMember} close={() => setPanel('')} save={async values =>
       updated(await api(roomPath(id) + '/members/' + encodeURIComponent(editingMember.id) + '/model', values))}/>}
     {panel === 'log' && <RoomLog room={room} close={() => setPanel('')} openGuide={setGuide}/>}

@@ -1,7 +1,8 @@
+import {replyPreview} from './reply-preview.js';
 import {spawn, execFile} from 'node:child_process';
-import {createHash} from 'node:crypto';
-import {existsSync, realpathSync} from 'node:fs';
-import {homedir} from 'node:os';
+import {createHash, randomUUID} from 'node:crypto';
+import {existsSync, realpathSync, writeFileSync, rmSync} from 'node:fs';
+import {homedir, tmpdir} from 'node:os';
 import {delimiter, isAbsolute, join, resolve} from 'node:path';
 import {promisify} from 'node:util';
 import {AgentError, defineAgent} from './base-agent.js';
@@ -52,8 +53,8 @@ class RpcError extends Error {
   }
 }
 
-function connect(config, cwd, onUpdate) {
-  const child = spawn(config.command,[...config.args,'--profile','acp'],{cwd,env:config.env,stdio:['pipe','pipe','pipe'],windowsHide:true});
+function connect(config, cwd, onUpdate, patch, onPreviewFrame) {
+  const child = spawn(config.command,[...config.args,'--profile','acp',...(patch ? ['--patch',patch] : [])],{cwd,env:config.env,stdio:['pipe','pipe','pipe'],windowsHide:true});
   let next = 0, buffer = '', terminal;
   const pending = new Map();
   const fail = error => {
@@ -83,8 +84,8 @@ function connect(config, cwd, onUpdate) {
             const reject=Array.isArray(msg.params?.options) && msg.params.options.find(o=>o?.kind==='reject_once' && typeof o.optionId==='string');
             write({id:msg.id,result:{outcome:reject ? {outcome:'selected',optionId:reject.optionId} : {outcome:'cancelled'}}});
           } else write({id:msg.id,error:{code:-32601,message:'Method not found'}});
-        } else if (msg.method === 'session/update') {
-          try {onUpdate(msg.params);}
+        } else if (msg.method === 'session/update' || msg.method === 'chat-room/preview') {
+          try { (msg.method === 'session/update' ? onUpdate : onPreviewFrame)?.(msg.params); }
           catch (error) {return fail(error);}
         }
       } else if (pending.has(msg.id)) {
@@ -121,7 +122,12 @@ function connect(config, cwd, onUpdate) {
 function jsonReply(text) {
   const trimmed = text.trim();
   // Some configured models wrap a JSON-only reply in a single Markdown fence.
-  return trimmed.match(/^```(?:json)?[ \t]*\r?\n([\s\S]+?)\r?\n[ \t]*```$/i)?.[1] ?? trimmed;
+  const fenced=trimmed.match(/^\x60{3}(?:json)?[ \t]*\r?\n([\s\S]+?)\r?\n[ \t]*\x60{3}$/i);
+  if (fenced) try {
+    const old=JSON.parse(fenced[1]);
+    if (typeof old?.text==='string' && Object.hasOwn(old,'wake_who')) return fenced[1];
+  } catch { /* Preserve Markdown code blocks. */ }
+  return text;
 }
 
 async function initialize(rpc) {
@@ -129,6 +135,7 @@ async function initialize(rpc) {
   if (info?.protocolVersion!==1 || !info.agentCapabilities?.sessionCapabilities?.close ||
       !info.agentCapabilities.sessionCapabilities.resume)
     throw new AgentError('CLI_PROTOCOL','DSH 的 ACP 版本不支持本项目需要的 session/resume 和 session/close');
+  return info.agentCapabilities.promptCapabilities?.image === true;
 }
 
 function modelOption(session) {
@@ -141,8 +148,17 @@ function modelChoices(option) {
     : [{id:item.value, name:item.name}]);
 }
 
+// DSH encodes the exact provider/model pair in the ACP model selector.
+function acpRoute(value) {
+  try {
+    const pair = JSON.parse(value);
+    if (Array.isArray(pair) && pair.length === 2 && pair.every(s => typeof s === 'string' && s.length))
+      return {provider:pair[0], model:pair[1]};
+  } catch { /* Other ACP versions can use opaque selector values. */ }
+}
+
 export function createDshAgent(configure = configuration) {
-  let catalogSession, pendingCatalog;
+  let catalogSession, catalogPromise;
   async function readCatalog() {
     const config = configure();
     const cwd = process.cwd();
@@ -176,10 +192,13 @@ export function createDshAgent(configure = configuration) {
   return defineAgent({
     id:'dsh',
     name:'DSH',
-    features:{resume:true},
+    features:{resume:true,images:true},
     listModels() {
-      pendingCatalog ??= readCatalog().finally(() => { pendingCatalog = undefined; });
-      return pendingCatalog;
+      catalogPromise ??= readCatalog().catch(error => {
+        catalogPromise = undefined;
+        throw error;
+      });
+      return catalogPromise;
     },
     providerSettings:()=>goSettings(configure().home),
     discoverModels,
@@ -189,8 +208,9 @@ export function createDshAgent(configure = configuration) {
       const prefix = JSON.stringify([provider.id]).slice(0,-1)+',';
       if (!provider.preset && current.some(model=>model.id.startsWith(prefix))) throw new AgentError('PROVIDER_EXISTS','此提供方 ID 已存在');
       saveProvider(configure().home,provider);
+      catalogPromise = undefined;
       try {
-        const models=await readCatalog();
+        const models=await this.listModels();
         const verified=provider.config.models.every(model=>models.some(row=>row.id===JSON.stringify([provider.id,model.id])));
         return {verified,models};
       } catch { return {verified:false,models:[]}; }
@@ -205,29 +225,57 @@ export function createDshAgent(configure = configuration) {
         return {command:null,error:'未能运行 DSH --version。请检查安装、PATH 或 CHAT_ROOM_DSH_ENTRY。'};
       }
     },
-    async run(member, prompt, options) {
+    async run(member, prompt, {onPreview, images = [], withoutImages} = {}) {
       if (member.permission !== 'danger-full-access')
         throw new AgentError('UNSUPPORTED_PERMISSION','DSH 未接入群聊权限隔离，必须明确选择不受限运行');
       const existing=member.sessionId;
       if (existing != null && !normalize(existing)) throw new AgentError('INVALID_SESSION','无效的 DSH 会话 ID');
       const config=configure();
       let id=existing, active=false, collecting=false, context=null, answer='', messageId, total=0;
-      const rpc=connect(config,member.cwd,params=>{
-        if (!collecting || params?.sessionId!==id) return;
-        const update=params.update;
-        if (update?.sessionUpdate==='usage_update' && Number.isSafeInteger(update.used) && update.used>=0 &&
-          Number.isSafeInteger(update.size) && update.size>0) context={used:update.used,capacity:update.size};
-        if (update?.sessionUpdate!=='agent_message_chunk' || update.content?.type!=='text' || typeof update.content.text!=='string') return;
-        total += update.content.text.length;
-        if (total>maxReply) throw new AgentError('INVALID_REPLY','DSH 回复过长');
-        if (typeof update.messageId==='string' && messageId!==update.messageId) {
-          messageId=update.messageId; answer='';
+      let decode = onPreview && replyPreview();
+      let live = false, liveSize = 0;
+      const patches = [];
+      let rpc, phase='初始化';
+      function open(route) {
+        const entries = [];
+        if (route) entries.push({id:'acp', config:route});
+        if (onPreview) entries.push({insert:[{id:'chat-room-live-preview',
+          name:new URL('./dsh-live-preview.js',import.meta.url).href}]});
+        let patch;
+        if (entries.length) {
+          patch = join(tmpdir(),'chat-room-dsh-'+randomUUID()+'.yml');
+          writeFileSync(patch,JSON.stringify(entries),{flag:'wx',mode:0o600});
+          patches.push(patch);
         }
-        answer+=update.content.text;
-      });
-      let phase='初始化';
+        return connect(config,member.cwd,params=>{
+          if (!collecting || params?.sessionId!==id) return;
+          const update=params.update;
+          if (update?.sessionUpdate==='usage_update' && Number.isSafeInteger(update.used) && update.used>=0 &&
+            Number.isSafeInteger(update.size) && update.size>0) context={used:update.used,capacity:update.size};
+          if (update?.sessionUpdate!=='agent_message_chunk' || update.content?.type!=='text' || typeof update.content.text!=='string') return;
+          total += update.content.text.length;
+          if (total>maxReply) throw new AgentError('INVALID_REPLY','DSH 回复过长');
+          if (typeof update.messageId==='string' && messageId!==update.messageId) {
+            messageId=update.messageId; answer='';
+            if (onPreview && !live) decode = replyPreview();
+          }
+          answer+=update.content.text;
+          if (decode && !live) onPreview(decode(update.content.text));
+        },patch,frame=>{
+          if (!onPreview || !collecting || frame?.sessionId!==id || typeof frame.text!=='string') return;
+          if (frame.start) { decode=replyPreview(); liveSize=0; }
+          live=true;
+          liveSize+=frame.text.length;
+          if (liveSize > maxReply) throw new AgentError('INVALID_REPLY','DSH 回复过长');
+          onPreview(decode(frame.text));
+        });
+      }
       try {
-        await initialize(rpc);
+        // An inherited session keeps its own route. A prior observation is only
+        // a startup hint; confirm currentValue again before attaching bytes.
+        const hint = existing && images.length ? acpRoute(member.imageInput?.model) : undefined;
+        rpc=open(hint);
+        let advertised = await initialize(rpc);
         const params={cwd:member.cwd,mcpServers:[]};
         phase = existing ? '续接会话' : '新建会话';
         const session = existing ? await rpc.request('session/resume',{...params,sessionId:existing})
@@ -235,6 +283,7 @@ export function createDshAgent(configure = configuration) {
         if (!existing) id=normalize(session?.sessionId);
         if (!id) throw new AgentError('INVALID_SESSION','DSH 未返回有效的会话 ID');
         active=true;
+        const initialModel = modelOption(session)?.currentValue;
         if (member.model) {
           phase='选择模型';
           const option = modelOption(session);
@@ -246,19 +295,59 @@ export function createDshAgent(configure = configuration) {
               throw new AgentError('INVALID_MODEL','DSH 未确认模型切换，请检查成员模型设置');
           }
         }
+        const model = member.model || initialModel;
+        const startupModel = existing ? (hint && member.imageInput.model) : initialModel;
+        let checked = Boolean(model && startupModel === model);
+        if (!checked && images.length) {
+          const route = acpRoute(model);
+          if (route) {
+            // DSH negotiates image input against the startup route, even when
+            // session/set_config_option later selects a different model.
+            phase='确认图片能力';
+            await rpc.request('session/close',{sessionId:id});
+            active=false;
+            rpc.stop();
+            rpc=open(route);
+            advertised=await initialize(rpc);
+            const resumed=await rpc.request('session/resume',{...params,sessionId:id});
+            active=true;
+            if (modelOption(resumed)?.currentValue !== model)
+              throw new AgentError('INVALID_MODEL','DSH 续接后的模型已变更，请重试');
+            checked=true;
+          }
+        }
+        const imageInput = {model:model ?? '',enabled:null};
+        if (checked) imageInput.enabled=advertised;
+        else if (!images.length && member.imageInput?.model === model) imageInput.enabled=member.imageInput?.enabled ?? null;
+        const textOnly = () => {
+          if (!withoutImages) throw new AgentError('IMAGE_INPUT_UNAVAILABLE','当前 DSH 会话未确认图片输入能力');
+          return [{type:'text',text:withoutImages()}];
+        };
+        let blocks = [{type:'text',text:prompt}];
+        if (images.length) {
+          if (imageInput.enabled)
+            blocks.push(...images.map(({type,bytes}) => ({type:'image',mimeType:type,data:bytes.toString('base64')})));
+          else blocks = textOnly();
+        }
         phase='群聊对话';
         collecting=true;
-        const result=await rpc.request('session/prompt',{sessionId:id,prompt:[{type:'text',text:
-          (options?.correction ? '只输出一个含 wake_who 的 JSON 对象，不要添加解释。' :
-            '这是群聊成员调用。最终只输出一个 JSON 对象 {"text":"Markdown 正文","wake_who":null}。wake_who 填准确的成员名、成员名数组，或 null。不要添加 JSON 以外的内容。')+
-          '\n\n'+prompt}]},180000);
+        const send = prompt => rpc.request('session/prompt',{sessionId:id,prompt},180000);
+        let result;
+        try { result=await send(blocks); }
+        catch (error) {
+          // Only retry an explicit pre-inference rejection of the image route.
+          if (blocks.length < 2 || !(error instanceof RpcError) || ![-32602,-32603].includes(error.rpcCode) ||
+              !/(does not declare image input|current model route could not be (?:resolved|verified) for image input)$/.test(error.detail)) throw error;
+          imageInput.enabled=false;
+          result=await send(textOnly());
+        }
         collecting=false;
         if (result?.stopReason!=='end_turn' || !answer.trim())
           throw new AgentError('INVALID_REPLY','DSH 未完成有效回复；请检查 acp 模型及凭据后重试');
         phase='关闭会话';
         active=false;
         await rpc.request('session/close',{sessionId:id},10000);
-        return {sessionId:id,sessionCreated:!existing,answer:jsonReply(answer),context};
+        return {sessionId:id,sessionCreated:!existing,answer:jsonReply(answer),context,imageInput};
       } catch (error) {
         if (existing && phase==='续接会话' && error.rpcCode===-32602 && ['session is not resumable: ', 'Invalid params: session is not resumable: '].some(prefix => error.detail===prefix+existing))
           throw new AgentError('SESSION_NOT_FOUND','DSH 原会话不存在或无法续接');
@@ -268,7 +357,8 @@ export function createDshAgent(configure = configuration) {
       } finally {
         collecting=false;
         if (active) await rpc.request('session/close',{sessionId:id},5000).catch(()=>{});
-        rpc.stop();
+        rpc?.stop();
+        for (const patch of patches) rmSync(patch,{force:true});
       }
     }
   });

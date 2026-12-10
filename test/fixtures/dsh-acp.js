@@ -7,10 +7,13 @@ if (process.argv.includes('--version')) {
   console.log('fixture dsh');
   process.exit(0);
 }
-if (process.argv.slice(2).join(' ') !== '--profile acp') process.exit(2);
+if (process.argv.slice(2,4).join(' ') !== '--profile acp') process.exit(2);
 const home=process.env.DSH_HOME;
 let active, waiting;
-const choices=['fast','pro'].map(value=>({value,name:value}));
+const choices=['fast','pro'].map(name=>({value:JSON.stringify(['fixture',name]),name}));
+const patchIndex=process.argv.indexOf('--patch');
+const startup=patchIndex<0 ? undefined : JSON.parse(readFileSync(process.argv[patchIndex+1],'utf8')).find(p=>p.id==='acp')?.config;
+const defaultModel=choices.find(c=>c.name===startup?.model)?.value ?? choices[0].value;
 const configOptions=model=>[{id:'model',type:'select',currentValue:model,options:[{name:'Fixture',options:choices}]}];
 const send=message => process.stdout.write(JSON.stringify({jsonrpc:'2.0',...message})+'\n');
 for await (const line of createInterface({input:process.stdin})) {
@@ -20,12 +23,12 @@ for await (const line of createInterface({input:process.stdin})) {
   const update=(sessionId,update)=>send({method:'session/update',params:{sessionId,update}});
   switch (method) {
     case 'initialize':
-      reply({protocolVersion:1,agentCapabilities:{sessionCapabilities:{close:{},resume:{}}}});
+      reply({protocolVersion:1,agentCapabilities:{promptCapabilities:{image:defaultModel===choices[1].value},sessionCapabilities:{close:{},resume:{}}}});
       break;
     case 'session/new':
       active=randomUUID();
-      writeFileSync(join(home,active),JSON.stringify({cwd:params.cwd,round:0,model:'fast'}));
-      reply({sessionId:active,configOptions:configOptions('fast')});
+      writeFileSync(join(home,active),JSON.stringify({cwd:params.cwd,round:0,model:defaultModel}));
+      reply({sessionId:active,configOptions:configOptions(defaultModel)});
       break;
     case 'session/resume': {
       const path=join(home,params.sessionId);
@@ -50,7 +53,8 @@ for await (const line of createInterface({input:process.stdin})) {
     }
     case 'session/prompt':
       if (params.sessionId!==active || params.prompt[0]?.type!=='text') process.exit(3);
-      waiting={id,content:params.prompt[0].text};
+      waiting={id,content:params.prompt[0].text,images:params.prompt.slice(1)};
+      if (waiting.images.length && (defaultModel!==choices[1].value || JSON.parse(readFileSync(join(home,active),'utf8')).model!==defaultModel)) process.exit(7);
       send({id:'permission',method:'session/request_permission',params:{sessionId:active,options:[
         {kind:'allow_once',optionId:'yes'}, {kind:'reject_once',optionId:'no'}
       ]}});
@@ -65,14 +69,17 @@ for await (const line of createInterface({input:process.stdin})) {
       const path=join(home,active);
       const state=JSON.parse(readFileSync(path,'utf8'));
       state.round++;
+      state.lastPrompt=waiting.content;
+      state.images=waiting.images;
       writeFileSync(path,JSON.stringify(state));
       const chunk=(session,messageId,text)=>update(session,{sessionUpdate:'agent_message_chunk',messageId,content:{type:'text',text}});
       chunk('some-other-session','wrong','其他会话');
       update(active,{sessionUpdate:'agent_thought_chunk',content:{type:'text',text:'不应显示'}});
-      chunk(active,'interim','暂存阶段');
+      chunk(active,'interim','{"text":"临时正文"}');
       const answer='\x60\x60\x60json\n'+JSON.stringify({text:'第 '+state.round+' 轮',wake_who:null})+'\n\x60\x60\x60';
-      chunk(active,'final',answer.slice(0,12));
-      chunk(active,'final',answer.slice(12));
+      const split=answer.indexOf('第')+1;
+      chunk(active,'final',answer.slice(0,split));
+      chunk(active,'final',answer.slice(split));
       update(active,{sessionUpdate:'usage_update',used:state.round*2,size:100});
       send({id:waiting.id,result:{stopReason:'end_turn'}});
       waiting=null;

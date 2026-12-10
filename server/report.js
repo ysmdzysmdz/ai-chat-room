@@ -46,13 +46,13 @@ export async function runtimeReport(store, roomId, memberId, live, registry = ag
     adapter.shellProbe.instructions(process.platform),
     '分别读取这些文件并计算 SHA256，按顺序返回哈希或真实错误：' + JSON.stringify(files),
     '对以下每个文件分别调用工具，在默认权限下独占新建文件，以 UTF-8 写入会话标记并读回。Windows 可用 New-Item -ItemType File -Value 写入（不加 -Force），Get-Content -LiteralPath -Raw 读回。保留文件给报告服务核验和清理。writes 按顺序返回实际读回的标记或该次工具的原始错误：' + JSON.stringify(probes),
-    '群聊 JSON 的 wake_who 填 null。text 填一段 JSON 字符串，字段为 shell、version、hashes（数组）、writes（数组）。'
+    '直接回复诊断结果 JSON，字段为 shell、version、hashes（数组）、writes（数组）。'
   ].join('\n');
   // Exercise the regular delivery and prompt cursor against an isolated room record.
   const isolated = new Rooms(':memory:', registry.run, 0, undefined, registry);
   try {
     isolated.save({id:room.id, name:room.name, cwd:room.cwd, members:[
-      {...member, provider, sessionId:null, cursor:0}, ...room.members.filter(m => m.kind !== 'ai')
+      {...member, provider, sessionId:null, cursor:0, joinHistory:undefined}, ...room.members.filter(m => m.kind !== 'ai')
     ], messages:[], limit:1, status:'idle', target:null, count:0});
     async function wake(text) {
       isolated.post(roomId, {text, wake_who:memberId});
@@ -90,7 +90,7 @@ export async function runtimeReport(store, roomId, memberId, live, registry = ag
     add('本次上下文用量', context ? '通过' : '未提供', context ? context.used + ' / ' + context.capacity + ' tokens' : '会话日志未返回本轮用量');
     if (!caps.resume) {add('会话续接','未提供','运行器未声明续接能力');return report;}
     isolated.post(roomId, {text:'诊断通知 ' + notice, wake_who:null});
-    const second = await wake('请在 text 中返回上一轮的会话标记和刚收到的诊断通知编号。wake_who 填 null。');
+    const second = await wake('请直接回复上一轮的会话标记和刚收到的诊断通知编号。');
     add('会话续接', second.call.outputSession === first.call.outputSession && second.msg.text.includes(token) ? '通过' : '失败', second.call.outputSession);
     add('增量投递', second.call.prompt.includes(notice) && !second.call.prompt.includes(token) && second.msg.text.includes(notice) ? '通过' : '失败', second.msg.text);
   } catch (error) { add('真实会话测试', '失败', error.message); }

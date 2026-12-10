@@ -29,7 +29,10 @@ export function goSettings(home) {
   const baseURL=entry.baseURL || goURL;
   const ref=entry.apiKeyEnv || 'OPENCODE_API_KEY';
   const credentials=documentAt(join(home,'.credentials.yaml'),'version: 1');
-  return {baseURL,models:(entry.models ?? []).map(m=>m.id),retry:entry.retryPolicy?.mode || 'normal',
+  const models=entry.models ?? [];
+  const modelInputs=Object.fromEntries(models.filter(m=>Array.isArray(m.input) && m.input.length)
+    .map(m=>[m.id,m.input.includes('image') ? 'image' : 'text']));
+  return {baseURL,models:models.map(m=>m.id),modelInputs,retry:entry.retryPolicy?.mode || 'normal',
     hasKey:Boolean(credentials.getIn(['refs',ref]) || process.env[ref])};
 }
 

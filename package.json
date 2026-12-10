@@ -10,12 +10,17 @@
     "build": "vite build",
     "start": "node server/main.js",
     "prestart": "npm run build",
-    "test": "node --test test/rooms.test.js test/broadcast.test.js test/codex-delete.test.js test/agents.test.js test/base-agent-integration.test.js test/dsh.test.js",
+    "test": "node --test test/rooms.test.js test/broadcast.test.js test/codex-delete.test.js test/agents.test.js test/base-agent-integration.test.js test/dsh.test.js test/dsh-live-preview.test.js",
     "test:web": "npm run build && node --test test/web.test.js test/markdown.test.js",
     "test:attachments": "npm run build && node --test test/attachments.test.js test/image-delivery.test.js",
     "test:codex": "node test/live.js"
   },
   "dependencies": {
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-markdown": "^6.5.3",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.2",
     "lucide-react": "^1.88.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

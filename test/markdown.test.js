@@ -40,6 +40,9 @@ test('Markdown renders as safe formatting in conversations and filtered logs', a
     '[文档](https://example.org/docs) [远程文件](file://example.org/doc.txt) [验收](<' + report + '>) [伪造](guide:../../secret) [相对](./api/rooms) <em>原始标签</em>',
     '![费城魔法花园](' + remotePhoto + ') [查看网页原图](' + remotePhoto + ') ![无效图](javascript:void)'].join('\n');
   await page.getByRole('textbox',{name:'群消息'}).fill(content);
+  const editor=page.getByRole('textbox',{name:'群消息'});
+  await expect(editor.locator('strong')).toHaveText('重点');
+  await expect(editor.locator('.draft-link').filter({hasText:'验收'})).toBeVisible();
   await page.getByRole('button',{name:'发送',exact:true}).click();
   async function verify(scope) {
     await expect(scope.locator('li strong')).toHaveText('重点');

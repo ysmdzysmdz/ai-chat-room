@@ -8,7 +8,6 @@ import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve, relative } from 'node:path';
 import { createInterface } from 'node:readline';
 import {sandboxMode} from '../shared/permissions.js';
-import { fileURLToPath } from 'node:url';
 
 /** @type {import('./base-agent.js').BaseAgent} */
 export const codexAgent = {
@@ -217,8 +216,8 @@ export async function sessionContext(sessionId, since, home = process.env.CODEX_
   return null;
 }
 
-export async function runCodex(member, prompt, {correction = false, images = []} = {}) {
-  if (!images.length) return runCodexTurn(member, prompt, correction, []);
+export async function runCodex(member, prompt, {images = []} = {}) {
+  if (!images.length) return runCodexTurn(member, prompt, []);
   const dir = await mkdtemp(join(resolve(tmpdir()), 'room-images-')).catch(() => {
     throw new Error('无法创建本轮图片临时目录');
   });
@@ -241,7 +240,7 @@ export async function runCodex(member, prompt, {correction = false, images = []}
       paths.push(path);
       await writeFile(path, image.bytes, {flag:'wx', mode:0o600});
     }
-    const result = await runCodexTurn(member, prompt, correction, paths);
+    const result = await runCodexTurn(member, prompt, paths);
     return {...result, answer:redact(result.answer)};
   } catch (e) {
     failed = true;
@@ -253,7 +252,7 @@ export async function runCodex(member, prompt, {correction = false, images = []}
   }
 }
 
-function runCodexTurn(member, prompt, correction, imagePaths) {
+function runCodexTurn(member, prompt, imagePaths) {
   const [command, ...args] = executable();
   const sandbox = sandboxMode(member.permission);
   args.push('exec', '--sandbox', sandbox);
@@ -262,7 +261,6 @@ function runCodexTurn(member, prompt, correction, imagePaths) {
   if (member.effort) args.push('-c', 'model_reasoning_effort=' + JSON.stringify(member.effort));
   if (member.model) args.push('--model', member.model);
   args.push('--json', '--skip-git-repo-check');
-  if (!correction) args.push('--output-schema', fileURLToPath(new URL('./reply.schema.json', import.meta.url)));
   for (const path of imagePaths) args.push('--image', path);
   if (member.sessionId) args.push(member.sessionId);
   args.push('-');

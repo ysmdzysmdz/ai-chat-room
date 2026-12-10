@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
-import { open, realpath } from 'node:fs/promises';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { open, opendir, realpath, stat } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { maxFileBytes } from '../shared/attachments.js';
 import { rasterType } from './attachments.js';
 
@@ -29,6 +29,15 @@ export async function readLocalPreview(room, path, imageOnly) {
   const target = await realpath(candidate);
   const allowed = await Promise.all(matches.map(root => realpath(root)));
   if (!sharedImage && !allowed.some(root => within(root, target))) throw new Error('文件位于当前群的工作目录之外');
+  if (!sharedImage && !imageOnly && (await stat(target)).isDirectory()) {
+    const entries = [];
+    for await (const entry of await opendir(target)) {
+      if (!entry.isFile() && !entry.isDirectory()) continue;
+      entries.push({name:entry.name, path:join(candidate,entry.name), directory:entry.isDirectory()});
+    }
+    entries.sort((a,b) => Number(b.directory)-Number(a.directory) || a.name.localeCompare(b.name,'zh-CN',{numeric:true}));
+    return {type:'application/json',body:JSON.stringify({entries})};
+  }
   const file = await open(target, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();

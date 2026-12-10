@@ -28,3 +28,32 @@ export function parseMentions(text, members) {
   if (text[end] === '@') throw new Error('未找到点名的成员');
   return { text: text.slice(end).trim(), wake_who: ids.length > 1 ? ids : ids[0] ?? null };
 }
+
+// Only the outer edges of a reply can address the next speakers.
+export function replyTargets(text, members) {
+  const ids = new Set(mentionPrefix(text,members).ids);
+  const names = [...new Set([...members.map(m=>m.id),'全体成员','all'])].sort((a,b)=>b.length-a.length);
+  let tail = text.trimEnd().replace(/[，,。！？!?；;：:.]+$/u,'').trimEnd();
+  const suffix = [];
+  while (tail) {
+    const name = names.find(id=>tail.endsWith('@'+id));
+    if (!name) break;
+    const before = tail.slice(0,-name.length-1);
+    // Do not interpret an email address or quoted example as a handoff.
+    if (before && /[\w.+%-]$/u.test(before) && !names.some(id=>before.endsWith('@'+id))) break;
+    if (/(?:^|\n)[ \t]*(?:`{3,}|~{3,})/.test(before)) {
+      let fence;
+      for (const line of before.split('\n')) {
+        const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+        if (!marker) continue;
+        if (!fence) fence=marker[1];
+        else if (marker[1].startsWith(fence) && !marker[2].trim()) fence=null;
+      }
+      if (fence) break;
+    }
+    suffix.unshift(...mentionPrefix('@'+name,members).ids);
+    tail=before.trimEnd();
+  }
+  for (const id of suffix) ids.add(id);
+  return ids.size>1 ? [...ids] : [...ids][0] ?? null;
+}

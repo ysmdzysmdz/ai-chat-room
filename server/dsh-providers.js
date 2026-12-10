@@ -22,6 +22,15 @@ export function providerConfig(input) {
   if (!['openai-completions','anthropic-messages','openai-responses','google-generative-ai'].includes(api)) throw new Error('不支持的 API 协议');
   if (!Array.isArray(input.models) || !input.models.length || input.models.length>100) throw new Error('请填写 1 至 100 个模型 ID');
   const models=[...new Set(input.models.map(value=>field(value,/^[^\s\x00-\x1f]{1,200}$/u,'模型 ID')))].map(id=>({id}));
+  if (input.modelInputs !== undefined) {
+    if (!input.modelInputs || typeof input.modelInputs !== 'object' || Array.isArray(input.modelInputs))
+      throw new Error('模型输入配置无效');
+    for (const [id,value] of Object.entries(input.modelInputs)) {
+      const model=models.find(m=>m.id===id);
+      if (!model || !['auto','text','image'].includes(value)) throw new Error('模型输入配置无效');
+      model.input = value === 'auto' ? [] : value === 'image' ? ['text','image'] : ['text'];
+    }
+  }
   const config={api,apiKeyEnv,baseURL:url,models};
   if(input.mode==='custom' && !input.apiKey) delete config.apiKeyEnv;
   if(input.displayName) config.displayName=field(input.displayName,/^[^\x00-\x1f]{1,100}$/u,'显示名称');
@@ -53,7 +62,8 @@ export function saveProvider(home, {id,config,preset,key}) {
       config.apiKeyEnv=previous.apiKeyEnv;
     if(preset && !key && config.baseURL!==goURL && previous?.baseURL!==config.baseURL)
       throw new Error('使用自定义 API 地址时请填写该地址的密钥');
-    if(previous && endpoint(previous.baseURL || goURL)===config.baseURL) config={...previous,...config,models:config.models.map(model=>previous.models?.find(m=>m.id===model.id) || model)};
+    if(previous && endpoint(previous.baseURL || goURL)===config.baseURL)
+      config={...previous,...config,models:config.models.map(model=>({...previous.models?.find(m=>m.id===model.id),...model}))};
     if(entry) entry.setIn(['config','providers',id],doc.createNode(config));
     else doc.contents.add(doc.createNode({id:'llm-pi-ai',config:{providers:{[id]:config}}}));
     writeFileSync(temp,String(doc),{flag:'wx',mode:source===undefined?0o600:statSync(file).mode & 0o777});

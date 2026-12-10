@@ -20,7 +20,7 @@ rooms.post(room.id, '@开发 请修好 sum.cjs，将工作交给评审。评审�
 await rooms.jobs.get(room.id);
 const first = rooms.get(room.id);
 console.log(first.messages.map(m => [m.author, m.text]));
-assert.equal(first.status, 'waiting');
+assert.equal(first.status, 'idle');
 assert.deepEqual(first.messages.map(m => m.author), ['群管家', 'user', 'user', '开发', '评审']);
 assert.equal(first.messages[3].wake_who, first.members[1].id);
 assert.equal(first.messages[4].wake_who, '用户');
@@ -34,7 +34,7 @@ const ids = sessions(first);
 assert.ok(ids.every(Boolean) && ids[0] !== ids[1]);
 rooms.db.close();
 const restarted = new Rooms(db);
-restarted.post(room.id, '验收通过。请评审把最终结果交给开发，由开发复述两个数值并结束本轮。');
+restarted.post(room.id, '@评审 验收通过。请评审把最终结果交给开发，由开发复述两个数值并结束本轮。');
 await restarted.jobs.get(room.id);
 const last = restarted.get(room.id);
 console.log(last.messages.at(-1));

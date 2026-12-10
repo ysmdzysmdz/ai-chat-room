@@ -2,10 +2,12 @@
  * The contract between a chat member and a CLI adapter. An adapter is shared;
  * the member's session and read cursor are not.
  * @typedef {{ id:string, provider:string, cwd:string, sessionId:string|null,
- *   secondWorkspace?:string, permission?:string, model?:string, effort?:string }} AgentMember
+ *   secondWorkspace?:string, permission?:string, model?:string, effort?:string, imageInput?:ImageInput }} AgentMember
+ * @typedef {{ model:string,enabled:boolean|null }} ImageInput
+ * @typedef {Record<string,"auto"|"text"|"image">} ModelInputs
  * @typedef {{ id:string, name?:string, efforts?:string[], contextCapacity?:number }} AgentModel
- * @typedef {{ correction?:boolean, images?:Array<{type:string, bytes:Buffer}> }} AgentOptions
- * @typedef {{ sessionId:string|null, answer:string, sessionCreated?:boolean, usage?:{input?:number,cachedInput?:number,output?:number}, context?:{used:number, capacity:number}|null }} AgentReply
+ * @typedef {{ correction?:boolean, onPreview?:(text:string)=>void, images?:Array<{type:string, bytes:Buffer}>, withoutImages?:()=>string }} AgentOptions
+ * @typedef {{ sessionId:string|null, answer:string, sessionCreated?:boolean, imageInput?:ImageInput, usage?:{input?:number,cachedInput?:number,output?:number}, context?:{used:number, capacity:number}|null }} AgentReply
  * @typedef {{ command?:string|null, version?:string, error?:string, shell?:string|null }} AgentDiagnosis
  * @typedef {{ instructions:(platform:string)=>string, accepts:(shell:string, version:unknown, platform:string)=>boolean }} AgentShellProbe
  * @typedef {{ normalize:(id:unknown)=>string|null, remove?:(id:string)=>Promise<void>, scope?:(member?:AgentMember)=>string, legacyFreshOwnership?:boolean }} AgentSessions
@@ -13,9 +15,9 @@
  *   id:string,
  *   name:string,
  *   run:(member:AgentMember, prompt:string, options?:AgentOptions)=>Promise<AgentReply>,
- *   providerSettings?:()=>{baseURL:string,models:string[],hasKey:boolean,retry:string},
+ *   providerSettings?:()=>{baseURL:string,models:string[],modelInputs?:ModelInputs,hasKey:boolean,retry:string},
  *   discoverModels?:(options:object)=>Promise<string[]>,
- *   registerModelProvider?:(config:{mode?:"preset"|"custom",id?:string,baseURL?:string,api?:string,apiKeyEnv?:string,apiKey?:string,displayName?:string,retry?:string,models:string[]})=>Promise<{verified:boolean,models:AgentModel[]}>,
+ *   registerModelProvider?:(config:{mode?:"preset"|"custom",id?:string,baseURL?:string,api?:string,apiKeyEnv?:string,apiKey?:string,displayName?:string,retry?:string,models:string[],modelInputs?:ModelInputs})=>Promise<{verified:boolean,models:AgentModel[]}>,
  *   listModels?:()=>Promise<AgentModel[]>,
  *   cachedModels?:()=>AgentModel[],
  *   diagnose?:(member:AgentMember)=>Promise<AgentDiagnosis>,
