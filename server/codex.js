@@ -1,5 +1,6 @@
 import {AgentError} from './base-agent.js';
 import {createHash} from 'node:crypto';
+import {replyPreview} from './reply-preview.js';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
@@ -14,7 +15,7 @@ export const codexAgent = {
   id:'codex',
   name:'Codex CLI',
   run:runCodex,
-  features:{resume:true,images:true,models:true,efforts:true,permissions:true},
+  features:{resume:true,images:true,models:true,efforts:true,permissions:true,cancel:true},
   context:(id,since)=>sessionContext(id,since),
   listModels:liveCodexModels,
   cachedModels:codexModels,
@@ -216,8 +217,9 @@ export async function sessionContext(sessionId, since, home = process.env.CODEX_
   return null;
 }
 
-export async function runCodex(member, prompt, {images = []} = {}) {
-  if (!images.length) return runCodexTurn(member, prompt, []);
+export async function runCodex(member, prompt, {images = [], promptTimeoutMs = 180000, signal} = {}) {
+  if (signal?.aborted) throw new AgentError('CANCELLED','已打断回复');
+  if (!images.length) return runCodexTurn(member, prompt, [], promptTimeoutMs, signal);
   const dir = await mkdtemp(join(resolve(tmpdir()), 'room-images-')).catch(() => {
     throw new Error('无法创建本轮图片临时目录');
   });
@@ -234,13 +236,14 @@ export async function runCodex(member, prompt, {images = []} = {}) {
   try {
     const extensions = {'image/png':'png','image/jpeg':'jpg','image/gif':'gif','image/webp':'webp'};
     for (const [index, image] of images.entries()) {
+      if (signal?.aborted) throw new AgentError('CANCELLED','已打断回复');
       const ext = extensions[image.type];
       if (!ext) throw new Error('不支持的图片格式');
       const path = join(dir, (index + 1) + '.' + ext);
       paths.push(path);
       await writeFile(path, image.bytes, {flag:'wx', mode:0o600});
     }
-    const result = await runCodexTurn(member, prompt, paths);
+    const result = await runCodexTurn(member, prompt, paths, promptTimeoutMs, signal);
     return {...result, answer:redact(result.answer)};
   } catch (e) {
     failed = true;
@@ -252,7 +255,8 @@ export async function runCodex(member, prompt, {images = []} = {}) {
   }
 }
 
-function runCodexTurn(member, prompt, imagePaths) {
+function runCodexTurn(member, prompt, imagePaths, promptTimeoutMs, signal) {
+  if (signal?.aborted) throw new AgentError('CANCELLED','已打断回复');
   const [command, ...args] = executable();
   const sandbox = sandboxMode(member.permission);
   args.push('exec', '--sandbox', sandbox);
@@ -275,17 +279,26 @@ function runCodexTurn(member, prompt, imagePaths) {
     let turnError = '';
     let completed = false, usage;
     let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
+    let cancelled = false;
+    const kill = () => {
+      if (!child.pid || child.exitCode != null || child.signalCode != null) return;
       if (process.platform === 'win32') {
-        spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
+        const killer=spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {windowsHide:true,stdio:'ignore'});
+        const fallback=()=>{if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL');};
+        killer.once('error',fallback);
+        killer.once('close',code=>{if(code!==0) fallback();});
       } else child.kill('SIGKILL');
-    }, 300_000);
+    };
+    const cancel = () => { cancelled=true;clearTimeout(timer);if (!timedOut) kill(); };
+    const timer = setTimeout(() => { timedOut=true;kill(); }, promptTimeoutMs);
+    const cleanup = () => { clearTimeout(timer);signal?.removeEventListener('abort',cancel); };
+    signal?.addEventListener('abort',cancel,{once:true});
     child.stderr.setEncoding('utf8').on('data', chunk => { detail = (detail + chunk).slice(-1800); });
     const lines = createInterface({ input: child.stdout });
     lines.on('line', line => {
       let event;
       try { event = JSON.parse(line); } catch { return; }
+      if (['item.updated','item.completed'].includes(event.type) && event.item?.type === 'agent_message' && typeof event.item.text === 'string' && replyPreview()(event.item.text).trim()) clearTimeout(timer);
       if (event.type === 'thread.started') sessionId = event.thread_id;
       if (event.type === 'item.completed' && event.item?.type === 'agent_message') answer = event.item.text;
       if (event.type === 'turn.failed') turnError = event.error?.message || 'Codex 执行失败';
@@ -299,9 +312,10 @@ function runCodexTurn(member, prompt, imagePaths) {
         }
       }
     });
-    child.once('error', error => { clearTimeout(timer); reject(error.code === 'ENOENT' && existsSync(member.cwd) ? new AgentError('CLI_NOT_FOUND','无法启动 Codex CLI，请检查安装及 PATH') : error); });
+    child.once('error', error => { cleanup(); reject(cancelled ? new AgentError('CANCELLED','已打断回复') : error.code === 'ENOENT' && existsSync(member.cwd) ? new AgentError('CLI_NOT_FOUND','无法启动 Codex CLI，请检查安装及 PATH') : error); });
     child.once('close', async code => {
-      clearTimeout(timer);
+      cleanup();
+      if (cancelled) return reject(new AgentError('CANCELLED','已打断回复'));
       if (timedOut || code !== 0 || turnError || !completed || !sessionId || !answer) {
         const reason = turnError || detail.trim();
         const missing = isCodexThreadId(member.sessionId) && [

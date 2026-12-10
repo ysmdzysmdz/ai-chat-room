@@ -77,6 +77,7 @@ test('Markdown renders as safe formatting in conversations and filtered logs', a
   assert.equal(denied.status(), 400);
   assert.match((await denied.json()).error, /工作目录之外/);
   await page.keyboard.press('Escape');
+  await page.getByRole('button',{name:'查看群成员'}).click();
   await page.getByRole('button',{name:'群聊日志'}).click();
   const log = page.getByRole('dialog',{name:'群聊日志'});
   await log.getByLabel('日志视图').selectOption('author:human');

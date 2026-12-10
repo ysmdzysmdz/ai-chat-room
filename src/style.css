@@ -23,9 +23,9 @@ nav button.selected{background:#315547;color:#f2ffee}
 .runtime{margin: auto 6px 0;padding:18px 5px 0;border-top:1px solid #385147;display:flex;gap:13px;align-items:center;font-size:14px;color:#c7d9d0}
 .runtime small,.member small{display:block;font-size:12px;margin-top:4px;color:#a6c3b5;font-family:"IBM Plex Mono",Consolas,monospace}
 .workspace{flex:1;min-width:0;display:flex;flex-direction:column}
-header{height:61px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 29px;background:#fff;gap:12px}
+header{height:48px;flex:none;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 29px;background:#fff;gap:12px}
 .crumb,.local,.by,.compose-tools,.mention,.primary,.starters,.section-title,.dialog-head,.chat-head p,.room-info p,.resume,.keys{display:flex;align-items:center}
-.crumb{gap:10px;color:#68786f;font-size:14px;min-width:0}.crumb b{color:#30443a;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.crumb{gap:10px;color:#68786f;font-size:14px;min-width:0}.workspace-tools{display:flex;align-items:center;gap:10px;flex:none}.crumb h1{font-size:15px;margin:0;color:#30443a;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .local{gap:7px;white-space:nowrap;font-size:12px;color:#41654f}.local i{width:7px;height:7px;border-radius:50%;background:#619f62}
 .columns{display:flex;flex:1;min-height:0}
 .chat{min-width:0;flex:1;display:flex;flex-direction:column;background:#fbfcfa}
@@ -48,7 +48,9 @@ h3 small{font-size:12px;font-weight:500;color:var(--muted);margin-left:4px}
 .room-info p{align-items:flex-start;gap:9px;margin:13px 0;color:#647269}
 .room-info svg{flex:none;margin-top:2px}
 code{font:12px/1.6 "IBM Plex Mono",Consolas,monospace;overflow-wrap:anywhere}
-.stream{overflow:auto;flex:1;min-height:0;padding:24px clamp(16px,3vw,46px);scrollbar-gutter:stable}
+.stream-frame{position:relative;display:flex;flex:1;min-height:0;min-width:0}.stream-content{display:flow-root;min-width:0}
+.jump-latest{position:absolute;bottom:10px;right:18px;z-index:1;border:1px solid var(--line);border-radius:16px;padding:6px 12px;color:var(--green);background:white;box-shadow:0 2px 8px #263b2d15}
+.stream{overflow-anchor:none;overflow:auto;flex:1;min-height:0;padding:24px clamp(16px,3vw,46px);scrollbar-gutter:stable}
 .stream.empty{display:grid;place-content:center;scrollbar-gutter:auto}
 .welcome{text-align:center;max-width:420px;margin:auto}
 .welcome-art{height:102px;width:154px;position:relative;margin:0 auto 18px;display:grid;place-items:center}
@@ -60,7 +62,7 @@ code{font:12px/1.6 "IBM Plex Mono",Consolas,monospace;overflow-wrap:anywhere}
 .starters{gap:9px;justify-content:center;margin-top:20px}.starters button{display:flex;align-items:center;gap:5px;background:white;border:1px solid #d5e0d6;border-radius:20px;padding:7px 13px;font-size:14px;color:#335c43}.starters button:hover{background:#ecf6ed}
 article{display:flex;gap:12px;margin:0 auto 24px;max-width:900px}.entry{flex:1;min-width:0}.by{gap:10px;margin:1px 0 6px}.by time{font-size:12px;color:#68796f}
 .body{white-space:pre-wrap;overflow-wrap:anywhere;font-size:16px;line-height:1.7}
-.handoff,.activity{display:inline-block;background:#e8f1e8;color:#416449;border-radius:6px;padding:5px 9px;font-size:13px;margin-top:8px}
+.handoff{display:inline-block;background:#e8f1e8;color:#416449;border-radius:6px;padding:5px 9px;font-size:13px;margin-top:8px}
 .notice,.error,.resume{color:#865123;font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}
 .notice,.resume{background:#faf0dd;border-radius:8px;padding:10px 13px;margin:10px 0}
 .compose-area{padding:8px clamp(16px,3vw,44px) 13px;background:#fbfcfa}
@@ -123,7 +125,7 @@ form .hint+label{margin-top:14px}
 .report-trigger:hover,.report-trigger:focus-visible{background:color-mix(in srgb,currentColor 8%,transparent);border-color:currentColor}
 .runtime-report pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85rem; }
 .runtime-report section > section { padding-block: .6rem; border-top: 1px solid #ddd; }
-.room-buttons { display: flex; flex-wrap: wrap; gap: 8px; } .room-buttons .log-open { margin-left: 0; }
+.room-buttons { display:grid;grid-template-columns:repeat(auto-fit,minmax(69px,1fr));gap:5px } .room-buttons .log-open { margin:0;padding:7px 4px;white-space:nowrap }
 .room-buttons + .section-title { margin-block-start: 16px; }
 
 .compose-actions,.staged-files,.staged-files span,.sent-file{display:flex;align-items:center;gap:8px}
@@ -174,7 +176,10 @@ label.delete-session-option{display:flex;align-items:flex-start;gap:.55rem;line-
 
 .history-picker{max-height:14rem;overflow:auto;min-width:0}.history-picker label{display:flex;align-items:flex-start;gap:.5rem;overflow-wrap:anywhere}.history-picker input{width:auto;flex:none}
 
-.preview-text{white-space:pre-wrap;overflow-wrap:anywhere}
+.reply-interrupt{width:24px;height:24px;flex:none}.reply-interrupt svg{fill:currentColor}
+.reply-wait{display:flex;align-items:center;gap:.55em;color:var(--muted,#626e68);font-size:.92rem}.reply-pulse{width:.45em;height:.45em;border-radius:50%;background:currentColor;flex:none}
+@media(prefers-reduced-motion:no-preference){.reply-pulse{animation:reply-pulse 1.8s ease-in-out infinite}}
+@keyframes reply-pulse{50%{opacity:.35}}
 .directory-preview{display:grid;gap:4px}.directory-preview button{display:flex;align-items:center;gap:8px;text-align:left;overflow-wrap:anywhere}.directory-preview svg{flex:none}
 
 .markdown-input .cm-editor{border-radius:15px;min-height:64px}

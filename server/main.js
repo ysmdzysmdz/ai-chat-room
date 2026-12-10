@@ -118,11 +118,11 @@ const server = http.createServer(async (req, res) => {
       const input = await body(req);
       return json(res, 200, store.setModel(decodeURIComponent(modelRoute[1]), decodeURIComponent(modelRoute[2]), input.model, input.effort));
     }
-    const route = path.match(/^\/api\/rooms\/by-name\/([^/]+)(?:\/(uploads|messages|members|retry|pause|calls|guides|files|report|settings))?$/);
+    const route = path.match(/^\/api\/rooms\/by-name\/([^/]+)(?:\/(uploads|messages|members|retry|pause|interrupt|calls|guides|files|report|settings))?$/);
     if (route) {
       const id = decodeURIComponent(route[1]);
       const action = route[2];
-      if (action === 'settings' && req.method === 'PATCH') return json(res, 200, store.setDefaultPermission(id, (await body(req)).defaultPermission));
+      if (action === 'settings' && req.method === 'PATCH') return json(res, 200, store.updateSettings(id, await body(req)));
       if (!action && req.method === 'PATCH') return json(res, 200, store.rename(id, (await body(req)).name));
       if (!action && req.method === 'DELETE') { const options = await body(req); return json(res, 200, await store.deleteRoom(id, {deleteAgentSessions:options?.deleteAgentSessions === true,deleteCodexSessions:options?.deleteCodexSessions === true})); }
       if (req.method === 'GET' && !action) return json(res, 200, store.view(id));
@@ -145,6 +145,7 @@ const server = http.createServer(async (req, res) => {
         if (action === 'report') return json(res, 200, await runtimeReport(store, id, input.member, input.live === true));
         if (action === 'messages') return json(res, 202, store.post(id, input));
         if (action === 'members') return json(res, 201, store.addMember(id, input));
+        if (action === 'interrupt') return json(res, 200, store.interrupt(id,input));
         if (action === 'pause') return json(res, 200, store.manualPause(id));
         if (action === 'retry') return json(res, 202, store.retry(id));
       }

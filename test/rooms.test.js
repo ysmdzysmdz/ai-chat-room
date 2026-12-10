@@ -29,9 +29,7 @@ test('steward Markdown files follow group and member edits without waking member
   assert.ok(!generated.includes(retired));
   store.addMember(room.id, {name:'荣荣', role:'检查文档'});
   const welcomeText = store.get(room.id).messages.at(-1).text;
-  assert.ok(welcomeText.includes('[群指南.md](<' + guide.replaceAll('\\','/') + '>)'));
-  assert.ok(welcomeText.includes('[群成员资料.md](<' + roster.replaceAll('\\','/') + '>)'));
-  assert.doesNotMatch(welcomeText, /guide:|http:/);
+  assert.equal(welcomeText, '欢迎新成员「荣荣」(检查文档)！');
   const instructions = join(dir, room.id, '荣荣', 'SECOND-AGENTS.md');
   assert.match(readFileSync(instructions, 'utf8'), /你是「项目协作」的成员「荣荣」。\n简介：检查文档/);
   assert.match(readFileSync(roster, 'utf8'), /荣荣（AI）：检查文档/);
@@ -52,7 +50,7 @@ test('steward Markdown files follow group and member edits without waking member
   await store.jobs.get(room.id);
   const history = JSON.parse(calls[0].split('如下：\n')[1]);
   assert.ok(calls[0].includes('SECOND-AGENTS.md 全文：\n' + migrated));
-  assert.deepEqual(history[0], {seq:1, sender:'群管家', text:welcomeText, wake_who:null});
+  assert.deepEqual(history[0], {seq:1, sender:'群管家', text:welcomeText});
   const before = store.get(room.id).messages.length;
   store.manageMember(room.id, '荣荣', {name:'静静', role:'复核'});
   assert.match(readFileSync(roster, 'utf8'), /静静（AI）：复核/);
@@ -61,8 +59,7 @@ test('steward Markdown files follow group and member edits without waking member
   assert.doesNotMatch(readFileSync(roster, 'utf8'), /静静/);
   store.manageMember(room.id, '群管家', {name:'管家'});
   store.rename(room.id, '开发群');
-  const movedGuide = join(dir, '开发群', '管家', '群指南.md').replaceAll('\\','/');
-  assert.ok(store.get('开发群').messages[0].text.includes(movedGuide));
+  assert.equal(store.get('开发群').messages[0].text, welcomeText);
   const updated = readFileSync(join(dir, '开发群', '管家', '群指南.md'), 'utf8');
   assert.match(updated, /群内使用中文/);
   assert.ok(!updated.includes(retired));
@@ -122,12 +119,20 @@ test('first wake includes the instruction file without a directory announcement,
     await store.jobs.get(room);
     return calls.at(-1);
   };
+  const docs = ['群指南.md','群成员资料.md'].map((file,i) => {
+    const path = join(dir,'相亲相爱','群管家',file);
+    const body = readFileSync(path,'utf8') + '\n手写规则 '+i+'\n第二行';
+    writeFileSync(path,body);
+    return file + ' 全文：\n' + body;
+  });
   const first = await wake('相亲相爱', '荣荣');
   assert.ok(first.prompt.includes(content));
+  assert.ok(first.prompt.split('## 正文与文档链接')[1].split('## 工作目录')[0].split('\n').includes('要向成员传递图片、文件，能下载就保存到工作目录或者第二工作目录，用 `![说明](图片路径)` 展示；有可用的图片直链也可以直接展示。'));
   assert.ok(!first.prompt.includes(initial));
-  assert.doesNotMatch(first.prompt, /你的第二工作目录|主要工作目录是|群管家公开资料目录|text 使用 Markdown/);
+  assert.doesNotMatch(first.prompt, /你的第二工作目录|群管家公开资料目录|text 使用 Markdown/);
   assert.equal(first.prompt.split('新增群消息按时间顺序如下：')[0],
-    markdownContract+'\nSECOND-AGENTS.md 全文：\n' + readFileSync(join(initial, 'SECOND-AGENTS.md'), 'utf8') + '\n');
+    'SECOND-AGENTS.md 全文：\n' + readFileSync(join(initial, 'SECOND-AGENTS.md'), 'utf8') + '\n' + docs.join('\n') + '\n');
+  assert.ok(docs[0].includes(markdownContract));
   assert.equal(first.cwd, process.cwd());
   assert.equal(first.path, initial);
   rmSync(join(dir, '另一群', '荣荣', 'SECOND-AGENTS.md'));
@@ -136,7 +141,9 @@ test('first wake includes the instruction file without a directory announcement,
   assert.match((await wake('另一群', '荣荣')).prompt, /稍后创建的约定/);
   store.db.close();
   store = new Rooms(file, run, 0);
-  assert.doesNotMatch((await wake('相亲相爱', '荣荣')).prompt, /第二工作目录|独立约定/);
+  const resumed = await wake('相亲相爱', '荣荣');
+  assert.ok(!resumed.prompt.includes(markdownContract));
+  assert.doesNotMatch(resumed.prompt, /群指南\.md 全文：|群成员资料\.md 全文：|手写规则|独立约定/);
   store.rename('相亲相爱', '新群');
   assert.match(readFileSync(join(dir, '新群', '荣荣', 'SECOND-AGENTS.md'), 'utf8'), /你是「新群」的成员「荣荣」。/);
   store.manageMember('新群', '荣荣', {name:'静静', role:'复核'});
@@ -246,7 +253,15 @@ test('a replacement starts fresh, archives prior calls and announces the handove
   await post('@开发 接替后的任务');
   assert.equal(calls[1].member.sessionId,null);
   assert.doesNotMatch(calls[1].prompt,/接替前的任务|旧上下文/);
-  assert.match(calls[1].prompt,/已重置上下文/);
+  const notice=reset.messages.at(-1);
+  assert.equal(notice.text,'成员「开发」已重置上下文，由新成员「开发」接替。接替成员沿用原第二工作目录。');
+  assert.equal(notice.kind,'member-change');
+  for(const doc of ['群指南','群成员资料']) assert.ok(calls[1].prompt.includes(doc+'.md 全文：\n# '+doc));
+  const rows=JSON.parse(calls[1].prompt.split('新增群消息按时间顺序如下：\n')[1]);
+  assert.deepEqual(rows.find(m=>m.seq===notice.seq),{seq:notice.seq,sender:'群管家',text:notice.text});
+  assert.ok(rows.every(m=>!Object.hasOwn(m,'wake_who')));
+  const renamed=store.resetMember(room.id,'开发',{name:'新开发'});
+  assert.equal(renamed.messages.at(-1).text,'成员「开发」已重置上下文，由新成员「新开发」接替。接替成员沿用原第二工作目录。');
 });
 test('group notes, targeted delivery, handoff and independent resume', async t => {
   const { room, calls, post } = setup(t, [() => reply('请求核对', room.members[1].id), reply('已核对'), reply('结束')]);
@@ -262,7 +277,7 @@ test('group notes, targeted delivery, handoff and independent resume', async t =
   assert.notEqual(result.members[0].sessionId, result.members[1].sessionId);
   assert.equal(result.messages.length, 7);
 });
-test('human mentions become wake IDs in stored messages and in the actual AI prompt', async t => {
+test('stored mentions route the turn; actual AI history retains visible mentions without wake IDs', async t => {
   const markdown = ['代码示例：', '```text', '@评审', '```'].join('\n');
   const { room, post, calls } = setup(t, [reply(markdown), reply('收到')]);
   const result = await post('@开发 请联系 a@example.com\n保留这行');
@@ -274,8 +289,8 @@ test('human mentions become wake IDs in stored messages and in the actual AI pro
   assert.equal(first.memberId, '用户');
   assert.ok(Number.isFinite(Date.parse(first.at)));
   assert.deepEqual(JSON.parse(calls[0].prompt.split('如下：\n')[1]), [
-    {seq:1, sender:'群管家', text:result.messages[0].text, wake_who:null},
-    {seq:2, sender:'用户', text:first.text, wake_who:room.members[0].id}
+    {seq:1, sender:'群管家', text:result.messages[0].text},
+    {seq:2, sender:'用户', text:first.text}
   ]);
   assert.equal(result.messages[2].text, markdown);
   assert.equal(result.messages[2].wake_who, null);
@@ -370,9 +385,7 @@ test('the steward welcomes a new member publicly without waking anyone', async t
   const added = store.addMember(room.id, {name:'文档', role:'维护使用手册'});
   const welcome = added.messages.at(-1);
   assert.equal(welcome.memberId, '群管家');
-  assert.match(welcome.text, /文档.*简介：维护使用手册.*群指南.md.*群成员资料.md/);
-  assert.ok(welcome.text.includes('[群指南.md](guide:room-guide)'));
-  assert.ok(welcome.text.includes('[群成员资料.md](guide:member-roster)'));
+  assert.equal(welcome.text, '欢迎新成员「文档」(维护使用手册)！');
   assert.equal(welcome.wake_who, null);
   assert.equal(added.status, 'idle');
   assert.equal(calls.length, 0);
@@ -384,6 +397,7 @@ test('the steward welcomes a new member publicly without waking anyone', async t
   assert.doesNotMatch(calls[0].prompt, /群管家公开资料目录|text 使用 Markdown/);
   assert.match(calls[0].prompt, /维护使用手册/);
   assert.deepEqual(store.calls(room.id, '文档').map(c => c.phase), ['reply']);
+  assert.equal(store.addMember(room.id,{name:'静静'}).messages.at(-1).text, '欢迎新成员「静静」！');
 });
 test('AI can address the human even at the turn limit; an unprefixed message stays in the group', async t => {
   const { store, room, post, calls } = setup(t, [reply('请决定', '用户'), reply('已收到')], 1);
@@ -439,8 +453,8 @@ test('a returning member reads profile and removal announcements on the next wak
   assert.equal(calls.length, 1);
   await post('@开发 继续');
   const unread = JSON.parse(calls[1].prompt.split('如下：\n')[1]);
-  assert.deepEqual(unread.slice(0, -1), notices.map(({seq, memberId, text, wake_who}) =>
-    ({seq, sender:memberId, text, wake_who})));
+  assert.deepEqual(unread.slice(0, -1), notices.map(({seq, memberId, text}) =>
+    ({seq, sender:memberId, text})));
 });
 test('profile and room edits preserve history and removal clears pending handoffs', async t => {
   const {room, store, calls, post} = setup(t, [reply('需要确认', '用户'), reply('请决定', '用户')]);
@@ -449,7 +463,10 @@ test('profile and room edits preserve history and removal clears pending handoff
   room.id = store.rename(room.id, '新群名').id;
   assert.throws(() => store.manageMember(room.id, dev.id, {name:'群管家',role:'验证'}));
   store.manageMember(room.id, dev.id, {name:'验证员',role:'验证变更'});
-  const next = await post('继续');
+  const plain = await post('继续');
+  assert.equal(plain.messages.at(-1).wake_who, null);
+  assert.equal(calls.length, 1);
+  const next = await post('@验证员 继续');
   const unread = JSON.parse(calls[1].prompt.split('如下：\n')[1]);
   assert.equal(unread[0].text, '群名已由「测试」改为「新群名」。');
   assert.match(calls[1].prompt, /新群名.*验证员.*验证变更/s);
@@ -569,6 +586,7 @@ test('a confirmed missing session pauses, then explicit retry replays history, n
   assert.equal(inputs.length,2);assert.equal(store.get(room.id).status,'paused');
   store.retry(room.id);await store.jobs.get(room.id);
   assert.deepEqual(inputs.map(x=>x.session),[null,'thread:1',null]);
+  for(const doc of ['群指南.md 全文：','群成员资料.md 全文：']) assert.deepEqual(inputs.map(i=>i.prompt.includes(doc)),[true,false,true]);
   for(const text of ['第一条','第二条','答复1'])assert.ok(inputs[2].prompt.includes(text));
   assert.deepEqual(store.get(room.id).messages.filter(m=>m.author==='甲').map(m=>m.text),['答复1','答复3']);
   const calls=store.calls(room.id,'甲');
@@ -634,6 +652,7 @@ test('DSH format retry clears the first draft and wakes the recipient only after
   const roomName='流式群';
   const store=new Rooms(':memory:',async (member,prompt,options)=>{
     turns++;
+    assert.equal(options.promptTimeoutMs,420000);
     if (turns===1) {
       options.onPreview('待纠正');
       assert.equal(store.previews.get(roomName).text,'待纠正');
@@ -653,6 +672,7 @@ test('DSH format retry clears the first draft and wakes the recipient only after
   },0);
   t.after(()=>store.db.close());
   store.create({name:roomName,cwd:process.cwd(),members:['前台','后勤'].map(name=>({name,provider:'dsh',permission:'danger-full-access'}))});
+  store.updateSettings(roomName,{dshPromptTimeoutMinutes:7});
   store.post(roomName,'@前台 开始');
   await store.jobs.get(roomName);
   assert.equal(turns,3);
@@ -669,4 +689,61 @@ test('plain Markdown replies route only edge mentions and preserve the full text
     ['@开发 请开始','开发'],[handoff,'评审'],[review,'用户']
   ]);
   assert.equal(room.status,'idle');
+});
+
+test('a stateless member receives current room guides on every fresh invocation',async t=>{
+  const {createAgentRegistry}=await import('../server/agents.js');
+  const prompts=[];
+  const registry=createAgentRegistry([{id:'once',name:'Once',features:{permissions:true},
+    async run(_,prompt){prompts.push(prompt);return {answer:'完成'};}}]);
+  const store=new Rooms(':memory:',undefined,0,undefined,registry);t.after(()=>store.db.close());
+  const room=store.create({name:'无状态群',cwd:process.cwd(),members:[{name:'甲',provider:'once'}]});
+  for(const task of ['第一轮','第二轮']) {
+    store.post(room.id,'@甲 '+task);await store.jobs.get(room.id);
+  }
+  assert.equal(prompts.length,2);
+  for(const prompt of prompts) for(const file of ['群指南.md','群成员资料.md'])
+    assert.equal(prompt.split(file+' 全文：\n').length,2);
+});
+
+test('forced interrupt is exact per call, discards late results, ends relay and allows fresh messages',async t=>{
+  const turns=[];
+  const roomId='打断测试';
+  let started;
+  const store=new Rooms(':memory:',async (member,prompt,options)=>{
+    turns.push(member.id);
+    if (turns.length>2) return {sessionId:'fresh',answer:'新的回复'};
+    started(options);
+    await new Promise(resolve=>options.signal.addEventListener('abort',resolve,{once:true}));
+    options.onPreview('过期预览');
+    return {sessionId:'ignore-late',answer:'不应发布 @乙'};
+  },0);
+  t.after(()=>store.db.close());
+  store.create({name:roomId,cwd:process.cwd(),members:['甲','乙'].map(name=>({name,provider:'dsh',permission:'danger-full-access'}))});
+  let stale;
+  for (const withText of [false,true]) {
+    const begun=new Promise(resolve=>{started=resolve});
+    store.post(roomId,'@甲 @乙 开始');
+    const job=store.jobs.get(roomId); const options=await begun;
+    const current=store.view(roomId).activeReply;
+    assert.equal(current.memberId,'甲'); assert.ok(current.runId);
+    if (stale) assert.throws(()=>store.interrupt(roomId,stale),/不支持打断/);
+    assert.throws(()=>store.interrupt(roomId,{...current,memberId:'乙'}),/不支持打断/);
+    assert.equal(options.signal.aborted,false);
+    if(withText) {options.onPreview('半句');assert.equal(store.previews.get(roomId).text,'半句');}
+    assert.equal(store.interrupt(roomId,current).activeReply.interrupting,true);
+    assert.equal(store.previews.has(roomId),false);
+    await job;
+    assert.throws(()=>store.interrupt(roomId,current),/不支持打断/);
+    const room=store.view(roomId);
+    assert.equal(room.status,'idle');assert.equal(room.target,null);assert.deepEqual(room.queue,[]);
+    assert.equal(room.activeReply,undefined);
+    assert.equal(room.members.find(m=>m.id==='甲').cursor,0);
+    assert.ok(!room.messages.some(m=>m.author==='甲'||m.author==='乙'));
+    assert.equal(store.calls(roomId,'甲').at(-1).status,'cancelled');
+    assert.equal(store.calls(roomId,'甲').at(-1).answer,null);
+    assert.equal(store.previews.has(roomId),false);stale=current;
+  }
+  store.post(roomId,'普通消息');store.post(roomId,'@乙 新工作');await store.jobs.get(roomId);
+  assert.deepEqual(turns,['甲','甲','乙']);assert.equal(store.get(roomId).messages.at(-1).text,'新的回复');
 });

@@ -1,12 +1,12 @@
 import MarkdownInput from './MarkdownInput.jsx';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import { createRoot } from 'react-dom/client';
 import { maxFiles, maxFileBytes, maxTotalBytes, attachmentLimitHint } from '../shared/attachments.js';
 import { broadcastId, broadcastLabel, mentionPrefix, mentionToken, parseMentions } from '../shared/mentions.js';
 import {defaultSandbox, sandboxModes, unrestrictedPermissionLabel} from '../shared/permissions.js';
 import { findGuide, guideLink, memberRoster, roomGuide } from '../shared/guide-links.js';
-import { AtSign, Check, ChevronRight, Code2, FileText, Folder, Hash, Layers2, Menu, MessageSquare, MessagesSquare, Plus, ScanLine, Send, SquareTerminal, UserRound, UsersRound, X } from 'lucide-react';
+import { AtSign, Check, ChevronRight, Code2, FileText, Folder, Layers2, Menu, MessageSquare, MessagesSquare, Plus, ScanLine, Send, Square, SquareTerminal, UserRound, UsersRound, X } from 'lucide-react';
 import './style.css';
 
 async function api(url, input, method = 'POST') {
@@ -39,7 +39,7 @@ function Modal({ title, close, children, className, locked = false }) {
   </dialog>;
 }
 const phases = {join:'入群初始化', reply:'群聊回复', format:'回复格式修正', handoff:'唤醒目标修正', lookup:'私下查询结果'};
-const callStates = {running:'调用中', completed:'已返回', failed:'调用失败', interrupted:'已中断'};
+const callStates = {running:'调用中', completed:'已返回', failed:'调用失败', cancelled:'用户已打断', interrupted:'已中断'};
 
 const roomPath = id => '/by-name/' + encodeURIComponent(id);
 
@@ -538,7 +538,7 @@ function RoomSettings({room, close, save, openReport}) {
     event.preventDefault();
     const values = Object.fromEntries(new FormData(event.currentTarget));
     setBusy(true);
-    try { await save(values); close(); }
+    try { await save({...values,dshPromptTimeoutMinutes:Number(values.dshPromptTimeoutMinutes),codexPromptTimeoutMinutes:Number(values.codexPromptTimeoutMinutes)}); close(); }
     catch (e) { setError(e.message); setBusy(false); }
   }
   return <Modal title="群聊设置" close={close}>
@@ -546,6 +546,8 @@ function RoomSettings({room, close, save, openReport}) {
     <form onSubmit={submit}>
       <PermissionSelect label="成员默认权限" name="defaultPermission" value={room.defaultPermission}/>
       <p className="hint">添加新成员时预选此权限，可为每位新成员单独选择。</p>
+      {['DSH','Codex'].map(name => {const key=name.toLowerCase()+'PromptTimeoutMinutes'; return <label key={key}>{name} 首段正文超时（分钟）<input type="number" name={key} min="1" max="60" step="1" required defaultValue={room[key] ?? 3} aria-describedby="first-text-help"/></label>;})}
+      <p className="hint" id="first-text-help">收到首段非空回复正文后不再自动超时；思考和工具输出不算正文。Codex 可能在整段完成后才报告正文。</p>
       {error && <p role="alert">{error}</p>}
       <button className="primary" disabled={busy || room.status === 'running'}>保存设置</button>
     </form>
@@ -654,9 +656,35 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
     selectedOption.current?.scrollIntoView({block:'nearest', inline:'nearest', container:'nearest'});
   }, [choice, completion]);
   const input = useRef(null);
-  const tail = useRef(null);
-  const followPreview = useRef(true);
+  const streamEl = useRef(null);
+  const streamContent = useRef(null);
+  const following = useRef(true);
+  const [detached,setDetached] = useState(false);
+  function jumpToLatest() {
+    following.current=true;
+    setDetached(false);
+    const el=streamEl.current;
+    if (el) el.scrollTop=el.scrollHeight;
+  }
+  function trackReadingPosition(e) {
+    const el=e.currentTarget;
+    following.current=el.scrollHeight-el.clientHeight-el.scrollTop<=40;
+    setDetached(!following.current);
+  }
+  useLayoutEffect(() => {
+    const el=streamEl.current, content=streamContent.current;
+    if (!el || !content) return;
+    jumpToLatest();
+    // Observe only geometry: polling the same room must not move the viewport.
+    // Follow intent is captured by scroll events, before any later content growth.
+    const resize=new ResizeObserver(()=>{
+      if (following.current && el.scrollHeight-el.clientHeight-el.scrollTop>1) el.scrollTop=el.scrollHeight;
+    });
+    resize.observe(el); resize.observe(content);
+    return ()=>resize.disconnect();
+  },[room?.id]);
   const [preview,setPreview] = useState(null);
+  const [interruptRequest,setInterruptRequest] = useState(null);
   const streamMember = room?.status === 'running' && room.members.find(m => m.id === room.target && m.provider === 'dsh')?.id;
   useEffect(() => {
     setPreview(null);
@@ -692,10 +720,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
     poll();
     return () => { alive = false; clearTimeout(timer); };
   }, [id]);
-  useEffect(() => { tail.current?.scrollIntoView({ block: 'nearest' }); }, [room?.messages.length, room?.target]);
-  useEffect(() => {
-    if (preview?.text && followPreview.current) tail.current?.scrollIntoView({block:'nearest'});
-  },[preview]);
+
   function updated(next) { revision.current++; setRoom(next); }
   function mention(member) {
     const start = completion?.start ?? mentionPrefix(draft, room.members).end;
@@ -712,6 +737,17 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
     const inPrefix = match && mentionPrefix(el.value.slice(0,start), room.members).end === start;
     setCompletion(inPrefix && el.selectionEnd === pos ? {start,end:pos,query:match[1]} : null);
     setChoice(0);
+  }
+  async function interruptReply(run) {
+    const request = {roomId:id, runId:run.runId};
+    setInterruptRequest(request);
+    setError('');
+    try {
+      // Use the regular room/SSE reconciliation; a delayed POST must not replace a newer run.
+      await api(roomPath(id) + '/interrupt', {runId:run.runId,memberId:run.memberId});
+    } catch (e) {
+      setInterruptRequest(current => current === request ? {...request,error:e.message} : current);
+    }
   }
   async function pauseConversation() {
     setBusy(true); setError('');
@@ -738,6 +774,12 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
     (m.id + ' ' + (m.role || '')).toLowerCase().includes(completion.query.toLowerCase())) : [];
   const profile = members.find(m => panel === 'profile-' + m.id);
   const running = room.status === 'running';
+  const replying = running && room.members.find(m => m.id === room.target && m.kind === 'ai');
+  const currentPreview = preview?.member === replying?.id && streamMember === replying?.id ? preview : null;
+  const activeReply = replying && room.activeReply?.memberId === replying.id ? room.activeReply : null;
+  const request = activeReply && interruptRequest?.roomId === id && interruptRequest.runId === activeReply.runId ? interruptRequest : null;
+  const interrupting = activeReply?.interrupting || (request && !request.error);
+  const waitingText = room.deliverAt ? '等待投递…' : ['正在理思路…','正在把想法串起来…','正在组织语言…'][(room.deliverySeq ?? 0) % 3];
   const ai = room.members.filter(m => m.kind === 'ai');
   const replacingMember = ai.find(m => panel === 'reset-' + m.id);
   const editingMember = ai.find(m => 'model-' + m.id === panel);
@@ -745,7 +787,8 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
     (agents.find(a => a.id === m.provider)?.name || m.provider) + ' · ' + modelLabel(m.provider, m.model);
   const roster = <>
     <div className="room-buttons"><button className="log-open" onClick={() => setPanel('manage')}>群聊资料</button>
-      <button className="log-open" onClick={() => setPanel('settings')}>群聊设置</button></div>
+      <button className="log-open" onClick={() => setPanel('settings')}>群聊设置</button>
+      <button className="log-open" onClick={() => setPanel('log')}>群聊日志</button></div>
     <div className="section-title"><h3>群成员 <small>{room.members.length}</small></h3>
     <button className="icon" disabled={running} onClick={() => setPanel('add')} aria-label="添加成员"><Plus size={17}/></button></div>
     {members.map((m, i) => <div className="member-row" key={m.id}><button className="member" onClick={() => mention(m)} title={'点名' + m.id}>
@@ -754,16 +797,12 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
       {m.kind === 'ai' && <button className="model-edit" disabled={running} aria-label={'修改' + m.id + '的模型'} onClick={() => setPanel('model-' + m.id)}>模型</button>}</div>)}
     <div className="room-info"><h3>工作目录</h3><p><Folder size={15}/><code>{room.cwd}</code></p></div></>;
   return <div className="workspace">
-    <header><div className="crumb"><button className="icon mobile-nav" aria-label="选择群聊" onClick={onMenu}><Menu size={20}/></button><Layers2 size={17}/> 工作台 <ChevronRight size={14}/> <b>{room.name}</b></div>
-      <span className="local"><i/>本地工作区</span></header>
+    <header><div className="crumb"><button className="icon mobile-nav" aria-label="选择群聊" onClick={onMenu}><Menu size={20}/></button><Layers2 size={17}/> 工作台 <ChevronRight size={14}/> <h1>{room.name}</h1></div>
+      <div className="workspace-tools"><span className="local"><i/>本地工作区</span>
+        <button className="icon roster-toggle" aria-label="查看群成员" onClick={() => setPanel('roster')}><UsersRound size={21}/></button></div></header>
     <div className="columns"><main className="chat">
-      <div className="chat-head"><div className="channel-icon"><Hash size={24}/></div><div><h1>{room.name}</h1><p>{room.members.length} 位成员</p></div>
-        <button className="log-open" onClick={() => setPanel('log')}>群聊日志</button>
-        <button className="icon roster-toggle" aria-label="查看群成员" onClick={() => setPanel('roster')}><UsersRound size={21}/></button></div>
-      <div className={'stream' + (!room.messages.length ? ' empty' : '')} aria-live="polite" onScroll={e => {
-        const el=e.currentTarget;
-        followPreview.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
-      }}>
+      <div className="stream-frame"><div ref={streamEl} className={'stream' + (!room.messages.length ? ' empty' : '')} aria-live="polite" onScroll={trackReadingPosition}>
+        <div ref={streamContent} className="stream-content">
         {!room.messages.length && <div className="welcome"><div className="welcome-art" aria-hidden="true">
           <div className="art-lines"/><div className="art-main"><Code2 size={33}/></div><div className="art-review"><Check size={22}/></div>
         </div><h2>{ai.length ? '从一次点名开始' : '群聊已就绪'}</h2><p>{ai.length ? '选择一位成员，发起这个群的第一条任务。' : '可以直接发送消息，也可以添加 AI 成员一起协作。'}</p>
@@ -774,12 +813,19 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
               <MessageBody message={m} roomId={room.id} openGuide={setGuide}/>{m.wake_who && <small className="handoff">{recipients(m)}</small>}<ContextUsage message={m}/>{m.failed && <small className="error">唤醒失败</small>}</div>
           </article>)}
         {!ai.length && room.messages.length > 0 && <button onClick={() => setPanel('add')}><Plus size={15}/>添加首位 AI 成员</button>}
-        {preview?.text && streamMember === preview.member && !room.messages.some(m => m.sourceCallId === preview.callId) ?
-          <article aria-label="回复预览"><Avatar index={room.members.findIndex(m => m.id === preview.member)}/>
-            <div className="entry"><div className="by"><strong>{preview.member}</strong><small>正在回复…</small></div>
-              <div className="body preview-text">{preview.text}</div></div>
-          </article> : running && <p className="activity">{room.target} {room.deliverAt ? '等待投递（3 秒）' : '正在回复…'}</p>}
-        <div ref={tail}/>
+        {replying && !(currentPreview && room.messages.some(m => m.sourceCallId === currentPreview.callId)) &&
+          <article key={'pending-'+replying.id+'-'+room.deliverySeq} aria-label="回复预览"><Avatar index={room.members.indexOf(replying)}/>
+            <div className="entry"><div className="by"><strong>{replying.id}</strong>
+              {activeReply && <button type="button" className="icon reply-interrupt" aria-label="打断回复" title="打断回复"
+                disabled={Boolean(interrupting)} onClick={() => interruptReply(activeReply)}><Square size={12} aria-hidden="true"/></button>}
+              {interrupting && <small role="status">正在打断…</small>}</div>
+              {request?.error && <small role="alert" className="error">{request.error}</small>}
+              {currentPreview?.text?.trim()
+                ? <MessageBody message={{text:currentPreview.text}} roomId={room.id} openGuide={setGuide}/>
+                : <div className="reply-wait" role="status"><span aria-hidden="true" className="reply-pulse"/>{waitingText}</div>}
+            </div></article>}
+        </div></div>
+        {detached && <button type="button" className="jump-latest" aria-label="回到最新" onClick={jumpToLatest}>↓ 回到最新</button>}
       </div>
       <div className="compose-area">{error && <p role="alert" className="error">{error}</p>}
         {running && <button className="resume" title="当前回复会完成；仅暂停后续投递" disabled={busy || room.pausing} onClick={pauseConversation}>{room.pausing ? '本次回复后暂停' : '暂停对话'}</button>}

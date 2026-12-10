@@ -49,7 +49,7 @@ function contents(room, file, previous) {
       .replace('成员名称、类型和职责见同目录下的《群成员资料.md》。', '成员名称、类型和简介见同目录下的《群成员资料.md》。');
   }
   const data = file === guideFile
-    ? ['## 群资料', '', '群名：' + room.name, '', '## 正文与文档链接', '', markdownContract,
+    ? ['## 群资料', '', '群名：' + room.name, '', '## 正文与文档链接', '', markdownContract, '', '要向成员传递图片、文件，能下载就保存到工作目录或者第二工作目录，用 `![说明](图片路径)` 展示；有可用的图片直链也可以直接展示。',
       '', '## 工作目录', '', '主要工作目录是 ' + room.cwd + '。用户和全体成员在这里共同处理项目文件。',
       '', '每位成员都有自己的第二工作目录，可以用来存放与项目无关的临时文件。',
       ...(bot.secondWorkspace ? ['各成员的第二工作目录都在 ' + dirname(bot.secondWorkspace) + ' 下，文件夹名就是成员名。'] : []),

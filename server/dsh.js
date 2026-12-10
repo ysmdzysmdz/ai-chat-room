@@ -99,6 +99,8 @@ function connect(config, cwd, onUpdate, patch, onPreviewFrame) {
   child.stdin.on('error', () => fail(new AgentError('CLI_EXIT','DSH ACP 连接中断')));
   child.on('error', error => fail(new AgentError(error.code==='ENOENT'?'CLI_NOT_FOUND':'CLI_START_FAILED',
     '无法启动 DSH CLI；请检查安装、PATH 或 CHAT_ROOM_DSH_ENTRY')));
+  let closed=false;
+  child.once('close',()=>{closed=true;});
   child.on('close', () => fail(new AgentError('CLI_EXIT','DSH ACP 提前退出；请检查 acp 配置和模型凭据')));
   return {
     request(method,params,ms=30000) {
@@ -106,11 +108,29 @@ function connect(config, cwd, onUpdate, patch, onPreviewFrame) {
       return new Promise((resolve,reject) => {
         const id=++next;
         const timer=setTimeout(() => fail(new AgentError('TIMEOUT','DSH 请求超时：'+method)),ms);
-        pending.set(id,{resolve,reject,timer});
+        pending.set(id,{resolve,reject,timer,method});
         write({id,method,params});
       });
     },
+    receivedBody() {
+      for (const req of pending.values()) if (req.method === 'session/prompt') clearTimeout(req.timer);
+    },
+    interrupt(sessionId) {
+      if (closed) return Promise.resolve();
+      // ACP cancel is a notification, not an acknowledgement or successful reply.
+      if (sessionId && [...pending.values()].some(req=>req.method==='session/prompt'))
+        write({method:'session/cancel',params:{sessionId}});
+      fail(new AgentError('CANCELLED','已打断回复'));
+      return new Promise(resolve=>{
+        const timer=setTimeout(()=>{
+          child.kill('SIGKILL');
+        },250);
+        child.once('close',()=>{clearTimeout(timer);resolve();});
+        child.stdin.end();
+      });
+    },
     stop() {
+      if (closed) return;
       child.stdin.end();
       const timer=setTimeout(() => child.kill('SIGKILL'),1500);
       timer.unref();
@@ -192,7 +212,7 @@ export function createDshAgent(configure = configuration) {
   return defineAgent({
     id:'dsh',
     name:'DSH',
-    features:{resume:true,images:true},
+    features:{resume:true,images:true,cancel:true},
     listModels() {
       catalogPromise ??= readCatalog().catch(error => {
         catalogPromise = undefined;
@@ -225,21 +245,24 @@ export function createDshAgent(configure = configuration) {
         return {command:null,error:'未能运行 DSH --version。请检查安装、PATH 或 CHAT_ROOM_DSH_ENTRY。'};
       }
     },
-    async run(member, prompt, {onPreview, images = [], withoutImages} = {}) {
+    async run(member, prompt, {onPreview, images = [], withoutImages, promptTimeoutMs = 180000, signal} = {}) {
+      if (signal?.aborted) throw new AgentError('CANCELLED','已打断回复');
       if (member.permission !== 'danger-full-access')
         throw new AgentError('UNSUPPORTED_PERMISSION','DSH 未接入群聊权限隔离，必须明确选择不受限运行');
       const existing=member.sessionId;
       if (existing != null && !normalize(existing)) throw new AgentError('INVALID_SESSION','无效的 DSH 会话 ID');
       const config=configure();
       let id=existing, active=false, collecting=false, context=null, answer='', messageId, total=0;
-      let decode = onPreview && replyPreview();
+      let decode = replyPreview(), previewDecode = replyPreview();
       let live = false, liveSize = 0;
       const patches = [];
-      let rpc, phase='初始化';
+      let rpc, phase='初始化', interrupting;
+      const cancel = () => { collecting=false;interrupting=rpc?.interrupt(active ? id : null); };
+      signal?.addEventListener('abort',cancel,{once:true});
       function open(route) {
         const entries = [];
         if (route) entries.push({id:'acp', config:route});
-        if (onPreview) entries.push({insert:[{id:'chat-room-live-preview',
+        entries.push({insert:[{id:'chat-room-live-preview',
           name:new URL('./dsh-live-preview.js',import.meta.url).href}]});
         let patch;
         if (entries.length) {
@@ -257,17 +280,21 @@ export function createDshAgent(configure = configuration) {
           if (total>maxReply) throw new AgentError('INVALID_REPLY','DSH 回复过长');
           if (typeof update.messageId==='string' && messageId!==update.messageId) {
             messageId=update.messageId; answer='';
-            if (onPreview && !live) decode = replyPreview();
+            decode = replyPreview();
           }
           answer+=update.content.text;
-          if (decode && !live) onPreview(decode(update.content.text));
+          const body=decode(update.content.text);
+          if (body.trim()) rpc.receivedBody();
+          if (!live) onPreview?.(body);
         },patch,frame=>{
-          if (!onPreview || !collecting || frame?.sessionId!==id || typeof frame.text!=='string') return;
-          if (frame.start) { decode=replyPreview(); liveSize=0; }
+          if (!collecting || frame?.sessionId!==id || typeof frame.text!=='string') return;
+          if (frame.start) { previewDecode=replyPreview(); liveSize=0; }
           live=true;
           liveSize+=frame.text.length;
           if (liveSize > maxReply) throw new AgentError('INVALID_REPLY','DSH 回复过长');
-          onPreview(decode(frame.text));
+          const body=previewDecode(frame.text);
+          if (body.trim()) rpc.receivedBody();
+          onPreview?.(body);
         });
       }
       try {
@@ -331,7 +358,7 @@ export function createDshAgent(configure = configuration) {
         }
         phase='群聊对话';
         collecting=true;
-        const send = prompt => rpc.request('session/prompt',{sessionId:id,prompt},180000);
+        const send = prompt => rpc.request('session/prompt',{sessionId:id,prompt},promptTimeoutMs);
         let result;
         try { result=await send(blocks); }
         catch (error) {
@@ -356,9 +383,12 @@ export function createDshAgent(configure = configuration) {
         throw error;
       } finally {
         collecting=false;
-        if (active) await rpc.request('session/close',{sessionId:id},5000).catch(()=>{});
-        rpc?.stop();
+        if (!interrupting && active) await rpc.request('session/close',{sessionId:id},5000).catch(()=>{});
+        signal?.removeEventListener('abort',cancel);
+        if (interrupting) await interrupting;
+        if (!interrupting) rpc?.stop();
         for (const patch of patches) rmSync(patch,{force:true});
+        if (signal?.aborted) throw new AgentError('CANCELLED','已打断回复');
       }
     }
   });

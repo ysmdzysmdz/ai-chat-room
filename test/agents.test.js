@@ -1,7 +1,53 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {runCodex} from '../server/codex.js';
 import {agentRegistry, createAgentRegistry} from '../server/agents.js';
 import {runtimeReport} from '../server/report.js';
+
+test('Codex interrupts the active exec process before and after body', {timeout:5000}, async t=>{
+  const {mkdtemp,writeFile,readFile,rm}=await import('node:fs/promises');
+  const {tmpdir}=await import('node:os'); const {join}=await import('node:path');
+  const {setTimeout:wait}=await import('node:timers/promises');
+  const cwd=await mkdtemp(join(tmpdir(),'chat-codex-cancel-'));
+  const saved=process.env.CHAT_CODEX_BIN; process.env.CHAT_CODEX_BIN=process.execPath;
+  const controller=new AbortController();
+  t.after(async()=>{controller.abort();if(saved===undefined) delete process.env.CHAT_CODEX_BIN; else process.env.CHAT_CODEX_BIN=saved; await rm(cwd,{recursive:true,force:true});});
+  await writeFile(join(cwd,'exec'),[
+    "const send=e=>console.log(JSON.stringify(e)); let input=''; process.stdin.on('data',c=>input+=c); process.stdin.on('end',()=>{",
+    "if(input==='body')send({type:'item.completed',item:{type:'agent_message',text:'first'}});",
+    "require('node:fs').writeFileSync('entered',String(process.pid)); setInterval(()=>{},1000);});"
+  ].join('\n'));
+  for (const input of ['empty','body']) {
+    const signal=new AbortController();
+    const timeout=setTimeout(()=>signal.abort(),2000);
+    const result=assert.rejects(runCodex({cwd},input,{promptTimeoutMs:10000,signal:signal.signal}),{code:'CANCELLED'});
+    const marker=join(cwd,'entered');
+    let pid;
+    for (let i=0;i<100&&!pid;i++) {pid=Number(await readFile(marker,'utf8').catch(()=>null));if(!pid)await wait(10);}
+    await wait(50); signal.abort();
+    await result; clearTimeout(timeout);
+    assert.ok(pid);
+    assert.throws(()=>process.kill(pid,0),{code:'ESRCH'});
+    await rm(marker);
+  }
+});
+
+test('Codex first-body deadline ignores status, thoughts and whitespace and stops after body', async t=>{
+  const {mkdtemp,writeFile,rm}=await import('node:fs/promises');
+  const {tmpdir}=await import('node:os'); const {join}=await import('node:path');
+  const cwd=await mkdtemp(join(tmpdir(),'chat-codex-first-text-'));
+  const saved=process.env.CHAT_CODEX_BIN; process.env.CHAT_CODEX_BIN=process.execPath;
+  t.after(async()=>{if(saved===undefined) delete process.env.CHAT_CODEX_BIN; else process.env.CHAT_CODEX_BIN=saved; await rm(cwd,{recursive:true,force:true});});
+  // node exec ... runs our local script in place of the CLI, with the real subprocess transport.
+  await writeFile(join(cwd,'exec'),[
+    "const send=e=>console.log(JSON.stringify(e)); let input=''; process.stdin.on('data',c=>input+=c); process.stdin.on('end',()=>{",
+    "send({type:'thread.started',thread_id:'fixture'}); for(const [type,text] of [['reasoning','thinking'],['command_execution','running'],['agent_message','   ']])send({type:'item.completed',item:{type,text}});",
+    "if(input==='body')send({type:'item.completed',item:{type:'agent_message',text:'first'}});",
+    "setTimeout(()=>send({type:'turn.completed'}),650);});"
+  ].join('\n'));
+  await assert.rejects(runCodex({cwd},'empty',{promptTimeoutMs:350}),{code:'TIMEOUT'});
+  assert.equal((await runCodex({cwd},'body',{promptTimeoutMs:350})).answer,'first');
+});
 
 test('registration enforces the BaseAgent contract and does not offer unimplemented runtimes', async () => {
   assert.throws(() => createAgentRegistry([{id:'bad',name:'Bad'}]), /必须提供/);
@@ -81,7 +127,7 @@ let q='';process.stdin.on('data',c=>q+=c);process.stdin.on('end',()=>{
   assert.deepEqual(await agentRegistry.getContext({...member,sessionScope:scope}),{used:18,capacity:128000});
   assert.equal(await agentRegistry.getContext({...member,sessionScope:'another-scope'}),null);
   assert.equal(await agentRegistry.getContext({...member,sessionScope:scope,sessionId:'../elsewhere'}),null);
-  assert.equal(agentRegistry.capabilities('codex').cancel,false);assert.equal(agentRegistry.capabilities('claude').images,false);
+  assert.equal(agentRegistry.capabilities('codex').cancel,true);assert.equal(agentRegistry.capabilities('dsh').cancel,true);assert.equal(agentRegistry.capabilities('claude').cancel,false);assert.equal(agentRegistry.capabilities('claude').images,false);
 });
 
 test('stateless adapters need no invented session and planned runtimes have no context',async()=>{

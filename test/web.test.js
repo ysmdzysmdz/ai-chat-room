@@ -11,7 +11,7 @@ async function expectRoomActionsAboveMembers(container) {
   const heading = container.getByRole('heading', {name:/^群成员/});
   await expect(heading).toBeVisible();
   const headingBox = await heading.boundingBox();
-  for (const name of ['群聊资料', '群聊设置']) {
+  for (const name of ['群聊资料', '群聊设置', '群聊日志']) {
     const button = container.getByRole('button', {name, exact:true});
     await expect(button).toBeVisible();
     const box = await button.boundingBox();
@@ -29,8 +29,15 @@ test('create a room, persist a note, add a member and mention them on mobile', a
     `import { start } from ${JSON.stringify(new URL('../server/main.js', import.meta.url).href)};`,
     "import {existsSync} from 'node:fs';",
     "start(async (member, prompt, options) => {",
+    "  if (member.provider === 'dsh' && prompt.includes('打断专项')) {",
+    "    options.onPreview('不会发布的半句');",
+    "    await new Promise((_, reject) => { const abort = () => reject(options.signal.reason); if (options.signal.aborted) abort(); else options.signal.addEventListener('abort',abort,{once:true}); });",
+    "  }",
     "  if (member.provider === 'dsh' && prompt.includes('分片验收')) {",
-    "    options.onPreview('第一段正文');",
+    "    while (!existsSync('start-preview')) await new Promise(r=>setTimeout(r,50));",
+    "    options.onPreview('**第一段正文**');",
+    "    while (!existsSync('grow-preview')) await new Promise(r=>setTimeout(r,50));",
+    "    options.onPreview('**第一段正文**' + ('\\n\\n新增分片内容'.repeat(40)));",
     "    while (!existsSync('finish-preview')) await new Promise(r=>setTimeout(r,50));",
     "    return {sessionId:member.id,answer:JSON.stringify({text:'第一段正文和第二段',wake_who:null})};",
     "  }",
@@ -91,15 +98,72 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await page.getByRole('button',{name:'修改DSH成员的模型'}).click();
   await expect(page.getByLabel('模型',{exact:true})).toHaveValue(dshModel);
   await page.getByRole('dialog').getByRole('button',{name:'关闭'}).click();
+  const chatName = await page.locator('h1').innerText();
+  const roomMessages = url+'/api/rooms/by-name/'+encodeURIComponent(chatName)+'/messages';
+  async function postFromAnotherView(text) {
+    const res = await page.request.post(roomMessages,{data:{text}});
+    assert.equal(res.status(),202);
+  }
+  for (let i=0;i<24;i++) await postFromAnotherView('滚动历史 '+i);
+  await expect(page.getByText('滚动历史 23',{exact:true})).toBeVisible();
+  const stream = page.locator('.stream');
+  const distance = () => stream.evaluate(el => el.scrollHeight-el.clientHeight-el.scrollTop);
+  await expect.poll(distance).toBeLessThanOrEqual(2);
   await page.getByLabel('群消息').fill('@DSH成员 分片验收');
   await page.getByRole('button',{name:'发送',exact:true}).click();
   const preview = page.getByRole('article',{name:'回复预览'});
-  await expect(preview).toContainText('第一段正文',{timeout:10000});
+  await expect(preview.locator('.by strong')).toHaveText('DSH成员');
+  await expect(preview.getByRole('status')).toHaveText(/正在理思路|正在把想法串起来|正在组织语言/,{timeout:10000});
+  const originalWidth = page.viewportSize();
+  await page.setViewportSize({width:390,height:750});
+  await page.emulateMedia({reducedMotion:'reduce'});
+  assert.ok(await preview.evaluate(el=>el.getBoundingClientRect().right<=window.innerWidth));
+  await expect(preview.locator('.reply-pulse')).toHaveCSS('animation-name','none');
+  await writeFile(join(data,'start-preview'),'');
+  await expect(preview.locator('.body strong')).toHaveText('第一段正文',{timeout:10000});
+  await expect(preview.getByRole('status')).toHaveCount(0);
+  await page.setViewportSize(originalWidth);
   await page.reload();
   await expect(preview).toContainText('第一段正文');
+  const latest = page.getByRole('button',{name:'回到最新',exact:true});
+  await expect.poll(distance).toBeLessThanOrEqual(2);
+  await stream.evaluate(el=>el.scrollTop=120);
+  await expect(latest).toBeVisible();
+  const scrollTop = () => stream.evaluate(el=>el.scrollTop);
+  const detached = await scrollTop();
+  assert.equal(detached,120);
+  await writeFile(join(data,'grow-preview'),'');
+  await expect(preview).toContainText('新增分片内容');
+  assert.equal(await scrollTop(),detached);
   await writeFile(join(data,'finish-preview'),'');
   await expect(page.locator('article .body').filter({hasText:'第一段正文和第二段'})).toHaveCount(1);
   await expect(preview).toHaveCount(0);
+  assert.equal(await scrollTop(),detached);
+  await postFromAnotherView('轮询收到，但不跳动');
+  await expect(page.getByText('轮询收到，但不跳动',{exact:true})).toBeVisible();
+  assert.equal(await scrollTop(),detached);
+  await latest.click();
+  await expect.poll(distance).toBeLessThanOrEqual(2);
+  await expect(latest).toHaveCount(0);
+  await stream.evaluate(el=>{el.scrollTop=el.scrollHeight-el.clientHeight-20;});
+  await postFromAnotherView('接近底部，继续跟随');
+  await expect(page.getByText('接近底部，继续跟随',{exact:true})).toBeVisible();
+  await expect.poll(distance).toBeLessThanOrEqual(2);
+  await expect(page.getByRole('button',{name:'打断回复'})).toHaveCount(0);
+  await page.getByLabel('群消息').fill('@DSH成员 打断专项');
+  await page.getByRole('button',{name:'发送',exact:true}).click();
+  await expect(preview).toContainText('不会发布的半句',{timeout:10000});
+  const interrupt = preview.getByRole('button',{name:'打断回复'});
+  await page.route('**/interrupt', route=>route.fulfill({status:409,json:{error:'该回复已不再运行'}}), {times:1});
+  await interrupt.click();
+  await expect(preview.getByRole('alert')).toHaveText('该回复已不再运行');
+  await expect(interrupt).toBeEnabled();
+  await interrupt.click();
+  await expect(preview).toHaveCount(0);
+  await expect(page.locator('article .body').filter({hasText:'不会发布的半句'})).toHaveCount(0);
+  await page.getByLabel('群消息').fill('打断后重新发送');
+  await page.getByRole('button',{name:'发送',exact:true}).click();
+  await expect(page.locator('article .body').filter({hasText:'打断后重新发送'})).toHaveCount(1);
   await page.getByRole('button', { name: '新建群聊' }).click();
   await page.getByLabel('群聊名称').fill('界面验收 #1%');
   const directoryField = page.getByRole('button', { name: /^工作目录/ });
@@ -124,11 +188,31 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await expect(page.locator('article').getByText('验收记录', { exact:true })).toBeVisible();
   await page.reload();
   await expect(page.locator('article').getByText('验收记录', { exact:true })).toBeVisible();
-  await expectRoomActionsAboveMembers(page.locator('aside.details'));
+  for (const width of [1630,950]) {
+    await page.setViewportSize({width,height:888});
+    await expectRoomActionsAboveMembers(page.locator('aside.details'));
+    const geometry=await page.evaluate(()=>({
+      top:document.querySelector('.stream').getBoundingClientRect().top,
+      actions:[...document.querySelectorAll('aside.details .room-buttons button')].map(el=>({y:el.offsetTop,right:el.getBoundingClientRect().right})),
+      edge:document.querySelector('aside.details').getBoundingClientRect().right
+    }));
+    assert.ok(geometry.top<=50);
+    assert.ok(geometry.actions.every(b=>b.right<=geometry.edge));
+    if(width===1630) assert.equal(new Set(geometry.actions.map(b=>b.y)).size,1);
+  }
+  await page.setViewportSize(originalWidth);
   await page.getByRole('button', {name:'群聊设置'}).click();
   await expect(page.getByLabel('成员默认权限')).toHaveValue('workspace-write');
+  await expect(page.getByLabel('DSH 首段正文超时（分钟）')).toHaveValue('3');
+  await expect(page.getByLabel('Codex 首段正文超时（分钟）')).toHaveValue('3');
+  await page.getByLabel('Codex 首段正文超时（分钟）').fill('6');
+  await page.getByLabel('DSH 首段正文超时（分钟）').fill('8');
   await page.getByLabel('成员默认权限').selectOption('read-only');
   await page.getByRole('button', {name:'保存设置'}).click();
+  await page.getByRole('button', {name:'群聊设置'}).click();
+  await expect(page.getByLabel('DSH 首段正文超时（分钟）')).toHaveValue('8');
+  await expect(page.getByLabel('Codex 首段正文超时（分钟）')).toHaveValue('6');
+  await page.getByRole('button', {name:'关闭'}).click();
   await page.route('**/api/rooms/agents/codex/models', r => r.fulfill({json:[{id:'fixture-adapter-model',efforts:['low']}]}));
   await page.getByRole('button', { name: '添加成员' }).click();
   await expect(page.getByLabel('模型', {exact:true}).locator('option').filter({hasText:'fixture-adapter-model'})).toHaveCount(1);
@@ -154,11 +238,8 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await page.getByRole('dialog').getByRole('button', { name: '添加成员' }).click();
   const welcome = page.locator('article').filter({hasText:'欢迎新成员「测试」'});
   await expect(welcome.locator('.by strong')).toHaveText('群管家');
-  await welcome.getByRole('link', {name:'群成员资料.md',exact:true}).click();
-  const doc = page.getByRole('dialog', {name:'群成员资料.md'});
-  await expect(doc.locator('.markdown-body h1')).toHaveText('群成员资料');
-  await expect(doc.locator('.markdown-body li').filter({hasText:'测试（AI）：验证边界条件'})).toBeVisible();
-  await doc.getByRole('button', {name:'关闭'}).click();
+  await expect(welcome.locator('.body')).toHaveText('欢迎新成员「测试」(验证边界条件)！');
+  await expect(welcome.getByRole('link')).toHaveCount(0);
   await page.getByRole('button', { name: '测试的资料' }).click();
   const profile = page.getByRole('dialog', { name: '成员资料' });
   await expect(profile.getByRole('button',{name:'查询最近记录'})).toBeDisabled();
@@ -237,6 +318,7 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await queryContext.click();
   await expect(profile).toContainText('1024 / 16384 tokens');
   await profile.getByRole('button',{name:'关闭'}).click();
+  await page.getByRole('button',{name:'查看群成员'}).click();
   await page.getByRole('button', {name:'群聊日志'}).click();
   const log = page.getByRole('dialog', {name:'群聊日志'});
   await expect(log.getByText('验收记录', {exact:true})).toBeVisible();

@@ -62,6 +62,13 @@ test('DSH group messages preserve member sessions after an app restart', {timeou
   assert.ok(catalogSession);
   const {id}=await api('','POST',{name:'DSH 群聊',cwd:root},201);
   const room='/by-name/'+encodeURIComponent(id);
+  assert.equal((await api(room)).dshPromptTimeoutMinutes,3);
+  assert.equal((await api(room)).codexPromptTimeoutMinutes,3);
+  for (const invalid of [0,61,1.5,null,'3']) await api(room+'/settings','PATCH',{codexPromptTimeoutMinutes:invalid},400);
+  await api(room+'/settings','PATCH',{codexPromptTimeoutMinutes:6});
+  for (const invalid of [0,61,1.5,null,'3']) await api(room+'/settings','PATCH',{dshPromptTimeoutMinutes:invalid},400);
+  await api(room+'/settings','PATCH',{dshPromptTimeoutMinutes:8});
+  assert.equal((await api(room+'/settings','PATCH',{defaultPermission:'read-only'})).dshPromptTimeoutMinutes,8);
   await api(room+'/members','POST',{name:'前台',provider:'dsh'},400);
   for (const name of ['前台','后勤'])
     await api(room+'/members','POST',{name,provider:'dsh',permission:'danger-full-access',model:name==='前台'?pro:''},201);
@@ -85,7 +92,7 @@ test('DSH group messages preserve member sessions after an app restart', {timeou
     assert.deepEqual(session.images,[]);
     if (attachments.length) assert.match(call.prompt,/小图\.png/);
     assert.ok(!call.prompt.includes(png.data));
-    assert.match(call.prompt,/直接用纯文本或 Markdown 回复/);
+    assert.equal(call.prompt.includes('直接用纯文本或 Markdown 回复'),!call.inputSession);
     return call;
   }
   const a=await ask('前台',1,[png,png]);
@@ -110,6 +117,8 @@ test('DSH group messages preserve member sessions after an app restart', {timeou
   assert.notEqual(a.outputSession,b.outputSession);
   await stop();
   base=await boot();
+  assert.equal((await api(room)).codexPromptTimeoutMinutes,6);
+  assert.equal((await api(room)).dshPromptTimeoutMinutes,8);
   await api(room+'/members/'+encodeURIComponent('前台')+'/model','POST',{model:pro});
   const after=await ask('前台',3,[png]);
   assert.equal(after.inputSession,a.outputSession);
@@ -145,6 +154,27 @@ test('DSH distinguishes an unknown session from a rejected permissions mode',asy
   const member={cwd:home,sessionId:'missing-session',permission:'danger-full-access'};
   await assert.rejects(adapter.run({...member,permission:'read-only'},'test'),{code:'UNSUPPORTED_PERMISSION'});
   await assert.rejects(adapter.run(member,'test'),{code:'SESSION_NOT_FOUND'});
+  assert.equal((await adapter.run({...member,sessionId:null},'fixture-timeout-body',{promptTimeoutMs:120})).answer.trim(),'first');
+  await assert.rejects(adapter.run({...member,sessionId:null},'fixture-timeout',{promptTimeoutMs:20}),{code:'TIMEOUT',message:'DSH 请求超时：session/prompt'});
+});
+
+test('DSH interrupts a prompt before and after body and sends native cancellation', {timeout:5000}, async t=>{
+  const home=await mkdtemp(join(tmpdir(),'chat-dsh-cancel-'));
+  t.after(()=>rm(home,{recursive:true,force:true,maxRetries:5}));
+  const adapter=createDshAgent(()=>({command:process.execPath,args:[entry],home,env:{...process.env,DSH_HOME:home}}));
+  for (const hasBody of [false,true]) {
+    const controller=new AbortController();
+    const entered=join(home,'entered'), cancelled=join(home,'cancelled');
+    const turn=adapter.run({cwd:home,sessionId:null,permission:'danger-full-access'},hasBody?'fixture-interrupt-body':'fixture-interrupt',{signal:controller.signal,onPreview:text=>{if(text.trim())controller.abort();}});
+    const rejected=assert.rejects(turn,{code:'CANCELLED'});
+    if (!hasBody) {
+      for (let i=0;i<100;i++) {if (await readFile(entered,'utf8').catch(()=>null)) break;await delay(10);}
+      controller.abort();
+    }
+    await rejected;
+    assert.equal(await readFile(cancelled,'utf8'),await readFile(entered,'utf8'));
+    await rm(entered);await rm(cancelled);
+  }
 });
 
 test('installed DSH routes images through ACP only to the selected vision model', {skip:!process.env.CHAT_TEST_DSH_ENTRY},async t=>{

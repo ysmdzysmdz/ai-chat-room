@@ -51,8 +51,28 @@ for await (const line of createInterface({input:process.stdin})) {
       reply({configOptions:configOptions(state.model)});
       break;
     }
+    case 'session/cancel':
+      writeFileSync(join(home,'cancelled'),params.sessionId);
+      break;
     case 'session/prompt':
       if (params.sessionId!==active || params.prompt[0]?.type!=='text') process.exit(3);
+      if (params.prompt[0].text.startsWith('fixture-interrupt')) {
+        if (params.prompt[0].text.endsWith('-body')) update(active,{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'body'}});
+        writeFileSync(join(home,'entered'),active);
+        // Keep the process alive after stdin closes: cancellation should enforce the grace period.
+        setInterval(()=>{},1000);
+        break;
+      }
+      if (params.prompt[0].text.startsWith('fixture-timeout')) {
+        update(active,{sessionUpdate:'agent_thought_chunk',content:{type:'text',text:'thinking'}});
+        update(active,{sessionUpdate:'tool_call',title:'working'});
+        update(active,{sessionUpdate:'usage_update',used:2,size:100});
+        update(active,{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'   '}});
+        if (!params.prompt[0].text.endsWith('-body')) break;
+        update(active,{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'first'}});
+        await new Promise(resolve=>setTimeout(resolve,220));
+        reply({stopReason:'end_turn'}); break;
+      }
       waiting={id,content:params.prompt[0].text,images:params.prompt.slice(1)};
       if (waiting.images.length && (defaultModel!==choices[1].value || JSON.parse(readFileSync(join(home,active),'utf8')).model!==defaultModel)) process.exit(7);
       send({id:'permission',method:'session/request_permission',params:{sessionId:active,options:[

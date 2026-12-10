@@ -6,7 +6,7 @@
  * @typedef {{ model:string,enabled:boolean|null }} ImageInput
  * @typedef {Record<string,"auto"|"text"|"image">} ModelInputs
  * @typedef {{ id:string, name?:string, efforts?:string[], contextCapacity?:number }} AgentModel
- * @typedef {{ correction?:boolean, onPreview?:(text:string)=>void, images?:Array<{type:string, bytes:Buffer}>, withoutImages?:()=>string }} AgentOptions
+ * @typedef {{ signal?:AbortSignal, correction?:boolean, onPreview?:(text:string)=>void, images?:Array<{type:string, bytes:Buffer}>, withoutImages?:()=>string }} AgentOptions
  * @typedef {{ sessionId:string|null, answer:string, sessionCreated?:boolean, imageInput?:ImageInput, usage?:{input?:number,cachedInput?:number,output?:number}, context?:{used:number, capacity:number}|null }} AgentReply
  * @typedef {{ command?:string|null, version?:string, error?:string, shell?:string|null }} AgentDiagnosis
  * @typedef {{ instructions:(platform:string)=>string, accepts:(shell:string, version:unknown, platform:string)=>boolean }} AgentShellProbe
@@ -21,7 +21,7 @@
  *   listModels?:()=>Promise<AgentModel[]>,
  *   cachedModels?:()=>AgentModel[],
  *   diagnose?:(member:AgentMember)=>Promise<AgentDiagnosis>,
- *   features?:{resume?:boolean,images?:boolean,models?:boolean,efforts?:boolean,permissions?:boolean},
+ *   features?:{cancel?:boolean,resume?:boolean,images?:boolean,models?:boolean,efforts?:boolean,permissions?:boolean},
  *   context?:(id:string,since:number,member?:AgentMember)=>Promise<{used:number,capacity:number}|null>,
  *   shellProbe?:AgentShellProbe,
  *   sessions?:AgentSessions
@@ -56,6 +56,6 @@ export function agentCapabilities(adapter) {
     efforts:f.efforts === true, permissions:f.permissions === true,
     removeSession:Boolean(adapter?.sessions?.remove), context:Boolean(adapter?.context),
     diagnose:Boolean(adapter?.diagnose), shellProbe:Boolean(adapter?.shellProbe),
-    cancel:false, steer:false, stream:false
+    cancel:f.cancel === true, steer:false, stream:false
   };
 }
