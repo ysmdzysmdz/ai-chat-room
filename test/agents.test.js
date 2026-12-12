@@ -56,7 +56,7 @@ test('registration enforces the BaseAgent contract and does not offer unimplemen
   assert.throws(() => agentRegistry.get('claude'), /Claude.*尚未接入/);
   assert.equal(agentRegistry.get('dsh').features.resume,true);
   assert.deepEqual(agentRegistry.catalog().map(({id, available,liveModels})=>[id,available,liveModels]),
-    [['codex',true,true],['dsh',true,true],['dsh-host',true,false],['claude',false,false]]);
+    [['codex',true,true],['dsh',true,true],['dsh-host',true,false],['chatgpt',true,false],['claude',false,false]]);
   const invalid = createAgentRegistry([{id:'bad',name:'Bad',run:async()=>({answer:42})}]);
   await assert.rejects(invalid.run({provider:'bad'},'prompt'), /sessionId 和 answer/);
 });

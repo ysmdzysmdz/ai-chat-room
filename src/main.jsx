@@ -4,15 +4,17 @@ import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { createRoot } from 'react-dom/client';
 import { maxFiles, maxFileBytes, maxTotalBytes, attachmentLimitHint } from '../shared/attachments.js';
-import { broadcastId, broadcastLabel, mentionPrefix, mentionToken, parseMentions } from '../shared/mentions.js';
+import { privateDraft, broadcastId, broadcastLabel, mentionPrefix, mentionToken, parseMentions } from '../shared/mentions.js';
 import {defaultSandbox, sandboxModes, unrestrictedPermissionLabel} from '../shared/permissions.js';
 import { findGuide, guideLink, memberRoster, roomGuide } from '../shared/guide-links.js';
 import { AtSign, Check, ChevronRight, Code2, FileText, Folder, Layers2, Menu, MessageSquare, MessagesSquare, Plus, ScanLine, Send, Square, SquareTerminal, UserRound, UsersRound, X } from 'lucide-react';
 import './style.css';
 
 async function api(url, input, method = 'POST') {
-  const response = await fetch('/api/rooms' + url, input === undefined ? {} : {
-    method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input)
+  let key=localStorage.getItem('private-view-v1');
+  if(!key){key=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');localStorage.setItem('private-view-v1',key);}
+  const response = await fetch('/api/rooms' + url, input === undefined ? {headers:{'X-Private-View':key}} : {
+    method, headers: { 'Content-Type': 'application/json','X-Private-View':key }, body: JSON.stringify(input)
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || '请求失败');
@@ -231,6 +233,68 @@ function GuidePreview({roomId, file:initialFile, close}) {
         /\.(md|markdown)$/i.test(name) ? <MarkdownBody text={preview.text} roomId={roomId} openGuide={openGuide}/> : <pre>{preview.text}</pre>}
     </div>
   </Modal>;
+}
+const parallelSlotLabels = {waiting:'等待',responding:'回复中',completed:'已回复',interrupted:'已打断',failed:'失败'};
+function ParallelRound({round, room, active, replies, renderMessage}) {
+  const storageKey = 'ai-chat-parallel-tab:'+room.id+':'+round.id;
+  const [selected,setSelected] = useState(() => {
+    try { return sessionStorage.getItem(storageKey) || round.slots[0]?.runId; }
+    catch { return round.slots[0]?.runId; }
+  });
+  const activeIndex = Math.max(0,round.slots.findIndex(slot=>slot.runId===selected));
+  const slot = round.slots[activeIndex];
+  const tabs = useRef([]);
+  if (!slot) return null;
+  const choose = (index,focus) => {
+    const runId = round.slots[index].runId;
+    setSelected(runId);
+    try { sessionStorage.setItem(storageKey,runId); } catch { /* Selection still works in this view. */ }
+    if (focus) tabs.current[index]?.focus();
+  };
+  const prefix = 'parallel-'+round.id;
+  const result = replies.get(slot.messageSeq);
+  return <section className="parallel-round" aria-label="并行发言">
+    <p className="parallel-round-caption">并行发言</p>
+    <div className="parallel-tabs" role="tablist" aria-label="并行成员">{round.slots.map((member,index) =>
+      <button type="button" role="tab" id={prefix+'-tab-'+index} key={member.runId}
+        aria-selected={index===activeIndex} aria-controls={prefix+'-panel'} tabIndex={index===activeIndex ? 0 : -1}
+        ref={el=>{tabs.current[index]=el;}} onClick={()=>choose(index,false)} onKeyDown={event=>{
+          const count=round.slots.length;
+          const next={ArrowLeft:(index+count-1)%count,ArrowRight:(index+1)%count,Home:0,End:count-1}[event.key];
+          if(next!==undefined){event.preventDefault();choose(next,true);}
+        }}><strong>{member.memberId}</strong><small>{parallelSlotLabels[member.status]}</small></button>)}</div>
+    <div id={prefix+'-panel'} role="tabpanel" aria-labelledby={prefix+'-tab-'+activeIndex}>
+      {result?.parallelRoundId === round.id ? renderMessage(result,slot.runId) :
+        <ParallelReplySlot key={slot.runId} slot={slot} roomId={room.id} active={active}
+          avatarIndex={room.members.findIndex(member=>member.id===slot.memberId)}/>}
+    </div>
+  </section>;
+}
+
+function ParallelReplySlot({slot, roomId, active, avatarIndex}) {
+  const [request,setRequest] = useState(null);
+  const canInterrupt = active && ['waiting','responding'].includes(slot.status) && slot.runId && slot.canInterrupt !== false;
+  const isInterrupting = slot.interrupting || request === 'pending';
+  const stateText = {waiting:'等待发言…',responding:'正在组织语言…',completed:'已回复',interrupted:'已打断',failed:'回复失败'}[slot.status];
+  async function interrupt() {
+    if (!canInterrupt || isInterrupting) return;
+    setRequest('pending');
+    try {
+      await api(roomPath(roomId)+'/interrupt',{memberId:slot.memberId,runId:slot.runId});
+    } catch (error) { setRequest({error:error.message}); }
+  }
+  return <article aria-label={slot.memberId+' 的并行回复'}><Avatar index={avatarIndex}/>
+    <div className="entry">
+      <div className="by"><strong>{slot.memberId}</strong>
+        {canInterrupt && <button type="button" className="icon reply-interrupt" aria-label={slot.localOnly ? '停止接收' : '打断回复'}
+          title={slot.localOnly ? '停止接收（原窗口可能继续执行）' : '打断回复'} disabled={isInterrupting} onClick={interrupt}>
+          <Square size={12} aria-hidden="true"/></button>}
+        {slot.localOnly && <small>原窗口可能继续执行</small>}
+      </div>
+      <p className="parallel-reply-state" role={active ? 'status' : undefined}>{isInterrupting && ['waiting','responding'].includes(slot.status) ? '正在打断…' : stateText}</p>
+      {(slot.error || request?.error) && <small className="error">{slot.error || request.error}</small>}
+    </div>
+  </article>;
 }
 function MessageBody({message, roomId, openGuide}) {
   // Keep historical welcomes clickable without rewriting the stored history.
@@ -459,8 +523,61 @@ function HostPicker({roomId}) {
   </section>;
 }
 
+function ChatGPTPicker({roomId}) {
+  const [rows, setRows] = useState([]);
+  const [selected, setSelected] = useState('');
+  const [error, setError] = useState('');
+  const [starting, setStarting] = useState(false);
+  const [revision, refresh] = useState(0);
+  useEffect(() => {
+    let active = true;
+    async function load() {
+      try {
+        const data = await api(roomPath(roomId) + '/chatgpt-chats');
+        if (!active) return;
+        const chats = data.chats || [];
+        if (data.current && !chats.some(row => row.id === data.current.id)) chats.unshift({...data.current, active: true});
+        setRows(chats);
+        setSelected(id => chats.some(row => row.id === id) ? id : '');
+        setError('');
+      } catch (e) {
+        if (active) { setRows([]); setError(e.message); }
+      }
+    }
+    load();
+    const timer = setInterval(load, 4000);
+    return () => { active = false; clearInterval(timer); };
+  }, [roomId, revision, starting]);
+  async function startDebug() {
+    if (!window.confirm('将结束正在运行的 ChatGPT 桌面端，并以调试模式重启（本机 127.0.0.1:9222）。进行中的生成会被中断。继续？')) return;
+    setStarting(true);
+    try { await api('/chatgpt-start', {}); refresh(n => n + 1); }
+    catch (e) { setError(e.message); }
+    finally { setStarting(false); }
+  }
+  const kindLabel = kind => kind === 'local' ? ' · Codex 本地' : kind === 'chatgpt' ? ' · 云会话' : kind === 'dot' ? ' · Dot 会话' : '';
+  return <section className="host-guide">
+    <p>点名后，群聊程序会把未读消息发进所选 ChatGPT 会话，等回复完成再带回群里。群友看不到原历史，但回复可能引用其中的内容。</p>
+    <div className="host-heading"><label htmlFor="chatgpt-chat">ChatGPT 桌面端的会话</label>
+      <button type="button" onClick={() => refresh(n => n + 1)}>刷新</button>
+    </div>
+    <select id="chatgpt-chat" name="chatgptChatId" required value={selected} onChange={e => setSelected(e.target.value)}>
+      <option value="" disabled>{rows.length ? '选择原会话' : starting ? '正在启动调试模式…' : '等待连接 ChatGPT 桌面端…'}</option>
+      {rows.map(row => <option key={row.id} value={row.id}>{row.title}{row.active ? '（当前打开）' : ''}{kindLabel(row.kind)}</option>)}
+    </select>
+    {error && <p role="alert" className="error">{error}</p>}
+    <button type="button" disabled={starting} onClick={startDebug}>{starting ? '正在以调试模式启动…' : '以调试模式重启 ChatGPT 桌面端'}</button>
+    <details>
+      <summary>列表为空或提示未连接？</summary>
+      <p>桥接需要桌面端带调试端口运行。点上方按钮会自动重启桌面端；也可手动运行：</p>
+      <pre><code>powershell -ExecutionPolicy Bypass -File server\chatgpt-debug-start.ps1</code></pre>
+      <p>调试端口只对本机开放。日常使用时从图标正常启动即可（无调试端口，桥接功能暂停）。</p>
+    </details>
+  </section>;
+}
+
 function Setup({ type, roomId, cwd, close, save, agents = [], member, defaultPermission, messages = [] }) {
-  const [historyMode, setHistoryMode] = useState(type === 'reset' ? 'none' : 'all');
+  const [historyMode, setHistoryMode] = useState('none');
   const [selectedMessages, setSelectedMessages] = useState([]);
   const group = type === 'room';
   const editing = type === 'model';
@@ -505,7 +622,7 @@ function Setup({ type, roomId, cwd, close, save, agents = [], member, defaultPer
       values.model ??= '';
       values.effort ??= '';
     }
-    if (type === 'reset' && historyMode === 'all') values.historyMessages = messages.filter(m => m.author !== 'system').map(m => m.seq);
+    if (type === 'reset' && historyMode === 'all') values.historyMessages = messages.filter(m => !m.privateTo && m.author !== 'system').map(m => m.seq);
     if ((type === 'member' || type === 'reset') && historyMode !== 'all')
       values.historyMessages = historyMode === 'selected' ? selectedMessages : [];
     if (group) values.limit = Number(values.limit);
@@ -518,20 +635,21 @@ function Setup({ type, roomId, cwd, close, save, agents = [], member, defaultPer
       {agents.map(a => <option key={a.id} value={a.id} disabled={!a.available}>{a.name}{a.available ? '' : '（尚未接入）'}</option>)}
     </select></label>
     {provider === 'dsh-host' && type === 'member' && <HostPicker roomId={roomId}/>}
+    {provider === 'chatgpt' && type === 'member' && <ChatGPTPicker roomId={roomId}/>}
     <label>简介<textarea name="role" defaultValue={member?.role} maxLength={500} rows="3"/></label></>}
     {(type === 'member' || type === 'reset') && <>
       <label>入群前可见的消息<select value={historyMode} onChange={e => setHistoryMode(e.target.value)}>
         <option value="all">全部历史消息</option><option value="none">仅入群后的消息</option><option value="selected">选择历史消息</option>
       </select></label>
       {historyMode === 'selected' && <fieldset className="history-picker"><legend>勾选要发给成员的历史消息</legend>
-        {messages.filter(m => m.author !== 'system').map(m => <label key={m.seq}>
+        {messages.filter(m => !m.privateTo && m.author !== 'system').map(m => <label key={m.seq}>
           <input type="checkbox" checked={selectedMessages.includes(m.seq)} onChange={e => {
             const checked = e.target.checked;
             setSelectedMessages(ids => checked ? [...ids, m.seq] : ids.filter(id => id !== m.seq));
           }}/>
           <span>#{m.seq} · {m.memberId ?? m.authorName ?? m.author}　{m.text} {m.attachments?.map(a => a.name).join('、')}</span>
         </label>)}
-        {!messages.some(m => m.author !== 'system') && <small>暂无历史消息</small>}
+        {!messages.some(m => !m.privateTo && m.author !== 'system') && <small>暂无历史消息</small>}
       </fieldset>}
     </>}
     {!group && !editing && (caps.permissions ? <PermissionSelect label="成员权限" name="permission" value={defaultPermission}/> :
@@ -540,6 +658,7 @@ function Setup({ type, roomId, cwd, close, save, agents = [], member, defaultPer
         <option value="danger-full-access">明确允许不受限运行</option>
       </select></label>)}
     {!group && provider === 'dsh' && <p className="hint">新会话使用 DSH 配置的模型，续接时沿用会话模型。指定模型后，下次点名生效。</p>}
+    {!group && provider === 'chatgpt' && <p className="hint">沿用原会话的模型、历史和工具。回复可能较慢，可随时点击「打断」；中断不会撤销已进入原会话的消息。</p>}
     {!group && caps.models && <><label>模型<select aria-label="模型" name="model" value={model} onChange={e => setModel(e.target.value)}>
       <option value="">{provider === 'dsh' ? '沿用 DSH 会话模型' : 'CLI 默认模型'}</option>{model && model !== '@custom' && !selected && <option value={model}>{modelLabel(provider,model)}</option>}
       {models.map(m => <option key={m.id} value={m.id}>{m.name || m.id}</option>)}{provider !== 'dsh' && <option value="@custom">手动输入…</option>}</select></label>
@@ -548,7 +667,7 @@ function Setup({ type, roomId, cwd, close, save, agents = [], member, defaultPer
         <option value="">CLI 默认</option>{Array.from(new Set([...(selected?.efforts || []), ...(model === member?.model && member.effort ? [member.effort] : [])])).map(e => <option key={e}>{e}</option>)}</select></label>}
       <p className="hint">{source}{selected?.contextCapacity ? ' · 标称上下文上限 '+selected.contextCapacity.toLocaleString()+' tokens' : ''}</p></>}
     {!group && caps.registerModelProvider && <button type="button" onClick={()=>setSettingsOpen(true)}>{agent.name} 运行器设置 · 添加第三方模型</button>}
-    {!editing && provider!=='dsh-host' && <div className="directory-field">
+    {!editing && !['dsh-host','chatgpt'].includes(provider) && <div className="directory-field">
       <input type="hidden" name="cwd" value={directory}/>
       <button className="directory-trigger" type="button" aria-haspopup="dialog" ref={directoryButton} disabled={busy}
         onClick={() => setPickingDirectory(true)}>
@@ -616,7 +735,7 @@ function RoomSettings({room, close, save, openReport}) {
       <label>每轮最多回复数<input name="limit" type="number" min="1" max="30" step="1" required defaultValue={room.limit ?? 6}/></label>
       <PermissionSelect label="成员默认权限" name="defaultPermission" value={room.defaultPermission}/>
       <p className="hint">添加新成员时预选此权限，可为每位新成员单独选择。</p>
-      {['DSH','Codex'].map(name => {const key=name.toLowerCase()+'PromptTimeoutMinutes'; return <label key={key}>{name} 首段正文超时（分钟）<input type="number" name={key} min="1" max="60" step="1" required defaultValue={room[key] ?? 3} aria-describedby="first-text-help"/></label>;})}
+      {['DSH','Codex'].map(name => {const key=name.toLowerCase()+'PromptTimeoutMinutes'; return <label key={key}>{name} 首段正文超时（分钟）<input type="number" name={key} min="1" max="60" step="1" required defaultValue={room[key] ?? (name==='Codex'?5:3)} aria-describedby="first-text-help"/></label>;})}
       <p className="hint" id="first-text-help">收到首段非空回复正文后不再自动超时；思考和工具输出不算正文。Codex 可能在整段完成后才报告正文。</p>
       {error && <p role="alert">{error}</p>}
       <button className="primary" disabled={busy || room.status === 'running'}>保存设置</button>
@@ -669,7 +788,8 @@ function Manage({ room, member, close, save, remove, agents, reset }) {
       {item.cwd && <><dt>主要工作目录</dt><dd>{item.cwd}</dd></>}
       {member?.kind === 'ai' && <><dt>模型 / 思考程度</dt><dd>{modelLabel(member.provider, member.model)} / {member.effort || '默认'}</dd>
         <dt>成员权限</dt><dd>{caps?.permissions ? sandboxModes[member.permission ?? defaultSandbox] : unrestrictedPermissionLabel(member.permission)}</dd>
-        <dt>会话 ID</dt><dd>{member.sessionId || member.hostBinding?.sessionId || '尚未建立'}</dd>
+        <dt>会话 ID</dt><dd>{member.sessionId || member.hostBinding?.sessionId || member.chatgptChat?.id || '尚未建立'}</dd>
+        {member.chatgptChat && <><dt>ChatGPT 原会话</dt><dd>{member.chatgptChat.title}</dd></>}
         {member.hostBinding?.registeredAs && <><dt>DSH 接入端</dt><dd>
           {['Desktop','Web'].map(label=><button key={label} type="button" disabled={busy || room.status==='running'} onClick={async()=>{
             if(!window.confirm('将「'+member.id+'」切换到 '+label+' 的同一会话？将使用该端的模型和工具权限，原端解除绑定。未保存的资料修改会丢失。'))return;
@@ -696,6 +816,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   const fileInput = useRef(null);
   async function stageFiles(added) {
     if (!added.length || busy) return;
+    if(/^\/私聊(?:\s|$)/u.test(draft.trimStart())){setError('私聊不支持上传共享附件');return;}
     const next = added;
     if (next.length > maxFiles || next.some(f => f.size > maxFileBytes) || next.reduce((n,f) => n+f.size,0) > maxTotalBytes) {
       setError(attachmentLimitHint); return;
@@ -800,18 +921,21 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
 
   function updated(next) { revision.current++; setRoom(next); }
   function mention(member) {
-    const start = completion?.start ?? mentionPrefix(draft, room.members).end;
+    const offset=draft.match(/^\s*\/私聊\s+/u)?.[0].length??0;
+    const start = completion?.start ?? (offset+mentionPrefix(draft.slice(offset), room.members).end);
     const end = completion?.end ?? start;
-    const token = mentionToken(member.id, room.members) + ' ';
+    const token = member.command ? '/私聊 ' : mentionToken(member.id, room.members) + ' ';
     setDraft(draft.slice(0,start) + token + draft.slice(end));
     setPanel(''); setCompletion(null);
     requestAnimationFrame(() => { input.current?.focus(); input.current?.setSelectionRange(start + token.length,start + token.length); });
   }
   function detectMention(el) {
     const pos = el.selectionStart;
+    if(pos===el.selectionEnd && pos===el.value.length && el.value.startsWith('/') && '/私聊'.startsWith(el.value)){setChoice(0);setCompletion({command:true,start:0,end:pos});return;}
     const match = el.value.slice(0,pos).match(/@([^@\s，,:：。！？!?、；;]*)$/u);
     const start = match?.index;
-    const inPrefix = match && mentionPrefix(el.value.slice(0,start), room.members).end === start;
+    const offset=el.value.match(/^\s*\/私聊\s+/u)?.[0].length??0;
+    const inPrefix = match && start>=offset && offset+mentionPrefix(el.value.slice(offset,start), room.members).end === start;
     setCompletion(inPrefix && el.selectionEnd === pos ? {start,end:pos,query:match[1]} : null);
     setChoice(0);
   }
@@ -831,15 +955,17 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
     try { updated(await api(roomPath(id) + '/pause', {})); }
     catch (e) { setError(e.message); } finally { setBusy(false); }
   }
-  async function send(retry = false) {
-    if (busy || room.status === 'running' || (!retry && !draft.trim())) return;
+  async function send(retry = false, mode = "serial") {
+    if (busy || room.status === 'running' || (mode === 'parallel' && room.status !== 'idle') || (!retry && !draft.trim())) return;
     setBusy(true); setError('');
     try {
       const message = {};
       if (!retry) {
-        const parsed = parseMentions(draft.trim(), room.members);
+        const dm=privateDraft(draft.trim(),room.members);
+        const parsed=dm?{wake_who:dm.id}:parseMentions(draft.trim(), room.members);
         message.text = draft.trim();
         message.wake_who = parsed.wake_who;
+        if (mode === "parallel") message.mode = mode;
       }
       updated(await api(roomPath(id) + (retry ? '/retry' : '/messages'), message));
       if (!retry) { setDraft(''); setCompletion(null); }
@@ -847,17 +973,51 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   }
   if (!room) return <main className="loading">{error || '正在打开群聊…'}</main>;
   const members = [...room.members].sort((a,b) => Number(b.kind === 'bot') - Number(a.kind === 'bot'));
-  const options = completion ? [{id:broadcastId,role:'全体成员'}, ...members].filter(m =>
+  const isDm=/^\/私聊(?:\s|$)/u.test(draft.trimStart());
+  let dmProblem='';if(isDm){try{privateDraft(draft.trim(),members)}catch(e){dmProblem=e.message}}
+  const candidates=members.filter(m=>m.kind==='ai' && (!isDm || !['dsh-host','chatgpt'].includes(m.provider)));
+  const options = completion?.command ? [{id:'/私聊',command:true}] : completion ? [...(isDm?[]:[{id:broadcastId,role:'全体成员'}]), ...candidates].filter(m =>
     (m.id + ' ' + (m.role || '')).toLowerCase().includes(completion.query.toLowerCase())) : [];
   const profile = members.find(m => panel === 'profile-' + m.id);
   const running = room.status === 'running';
-  const replying = running && room.members.find(m => m.id === room.target && m.kind === 'ai');
+  const parallelActive = Boolean(running && room.parallelRoundId);
+  const replying = running && !parallelActive && room.members.find(m => m.id === room.target && m.kind === 'ai');
+  let canSendParallel = false;
+  if (!isDm) {
+    try {
+      const parsed = parseMentions(draft.trim(), room.members);
+      const targets = Array.isArray(parsed.wake_who) ? parsed.wake_who : [parsed.wake_who];
+      canSendParallel = targets.includes(broadcastId) ? candidates.length > 0 :
+        targets.length > 0 && targets.every(id => candidates.some(member => member.id === id));
+    } catch { /* Incomplete mentions stay editable without displaying an error. */ }
+  }
   const currentPreview = preview?.member === replying?.id && streamMember === replying?.id ? preview : null;
   const activeReply = replying && room.activeReply?.memberId === replying.id ? room.activeReply : null;
   const request = activeReply && interruptRequest?.roomId === id && interruptRequest.runId === activeReply.runId ? interruptRequest : null;
   const interrupting = activeReply?.interrupting || (request && !request.error);
   const waitingText = room.deliverAt ? '等待投递…' : ['正在理思路…','正在把想法串起来…','正在组织语言…'][(room.deliverySeq ?? 0) % 3];
   const ai = room.members.filter(m => m.kind === 'ai');
+  const parallelReplies = new Map(room.messages.filter(m => m.parallelRoundId).map(m => [m.seq,m]));
+  const claimed = new Set();
+  for (const m of room.messages) {
+    for (const slot of m.parallelRound?.slots ?? []) {
+      if (parallelReplies.get(slot.messageSeq)?.parallelRoundId === m.parallelRound.id) claimed.add(slot.messageSeq);
+    }
+  }
+  const renderMessage = (m, key) => m.author === 'system' ? <div className="notice" key={key}><MessageBody message={m} roomId={room.id} openGuide={setGuide}/></div> :
+    <article key={key}><Avatar user={m.author === 'user'} index={room.members.findIndex(x => x.id === m.memberId)}/>
+      <div className="entry"><div className="by">{m.privateTo && <small>私聊 · {m.privateTo}</small>}<strong>{m.author === 'user' ? '你' : m.author}</strong><time>{new Date(m.at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}</time></div>
+        <MessageBody message={m} roomId={room.id} openGuide={setGuide}/>{m.wake_who && <small className="handoff">{recipients(m)}</small>}<ContextUsage message={m}/>{m.failed && <small className="error">唤醒失败</small>}</div>
+    </article>;
+  const chatEntries = room.messages.map(m => {
+    if (claimed.has(m.seq)) return null;
+    if (!m.parallelRound) return renderMessage(m,m.seq);
+    return <React.Fragment key={m.seq}>
+      {renderMessage(m,m.seq)}
+      <ParallelRound round={m.parallelRound} room={room} active={parallelActive && room.parallelRoundId===m.parallelRound.id}
+        replies={parallelReplies} renderMessage={renderMessage}/>
+    </React.Fragment>;
+  });
   const replacingMember = ai.find(m => panel === 'reset-' + m.id);
   const editingMember = ai.find(m => 'model-' + m.id === panel);
   const memberLabel = m => m.kind === 'human' ? '你 · 真人成员' : m.kind === 'bot' ? '群管家 · 本地脚本' :
@@ -886,11 +1046,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
           <div className="art-lines"/><div className="art-main"><Code2 size={33}/></div><div className="art-review"><Check size={22}/></div>
         </div><h2>{ai.length ? '从一次点名开始' : '群聊已就绪'}</h2><p>{ai.length ? '选择一位成员，发起这个群的第一条任务。' : '可以直接发送消息，也可以添加 AI 成员一起协作。'}</p>
           <div className="starters">{!ai.length && <button onClick={() => setPanel('add')}><Plus size={15}/>添加首位 AI 成员</button>}{ai.slice(0, 2).map(m => <button key={m.id} onClick={() => mention(m)}><AtSign size={15}/>{m.id}</button>)}</div></div>}
-        {room.messages.map(m => m.author === 'system' ? <div className="notice" key={m.seq}><MessageBody message={m} roomId={room.id} openGuide={setGuide}/></div> :
-          <article key={m.seq}><Avatar user={m.author === 'user'} index={room.members.findIndex(x => x.id === m.memberId)}/>
-            <div className="entry"><div className="by"><strong>{m.author === 'user' ? '你' : m.author}</strong><time>{new Date(m.at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})}</time></div>
-              <MessageBody message={m} roomId={room.id} openGuide={setGuide}/>{m.wake_who && <small className="handoff">{recipients(m)}</small>}<ContextUsage message={m}/>{m.failed && <small className="error">唤醒失败</small>}</div>
-          </article>)}
+        {chatEntries}
         {!ai.length && room.messages.length > 0 && <button onClick={() => setPanel('add')}><Plus size={15}/>添加首位 AI 成员</button>}
         {replying && !(currentPreview && room.messages.some(m => m.sourceCallId === currentPreview.callId)) &&
           <article key={'pending-'+replying.id+'-'+room.deliverySeq} aria-label="回复预览"><Avatar index={room.members.indexOf(replying)}/>
@@ -907,18 +1063,18 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
         {detached && <button type="button" className="jump-latest" aria-label="回到最新" onClick={jumpToLatest}>↓ 回到最新</button>}
       </div>
       <div className="compose-area">{error && <p role="alert" className="error">{error}</p>}
-        {running && <button className="resume" title="当前回复会完成；仅暂停后续投递" disabled={busy || room.pausing} onClick={pauseConversation}>{room.pausing ? '本次回复后暂停' : '暂停对话'}</button>}
+        {running && !parallelActive && <button className="resume" title="当前回复会完成；仅暂停后续投递" disabled={busy || room.pausing} onClick={pauseConversation}>{room.pausing ? '本次回复后暂停' : '暂停对话'}</button>}
         {room.status === 'paused' && room.target && <button className="resume" disabled={busy} onClick={() => send(true)}>继续本轮接力</button>}
         <div className="composer">
-          {completion && <div className="mention-popup" role="listbox" aria-label="点名候选">
+          {completion && !parallelActive && <div className="mention-popup" role="listbox" aria-label={completion.command ? "命令候选" : "点名候选"}>
           {options.length ? options.map((m,i) => <button role="option" aria-selected={choice === i} ref={choice === i ? selectedOption : null} key={m.id}
-            onMouseDown={e => e.preventDefault()} onClick={() => mention(m)}>{m.id === broadcastId ? broadcastLabel : '@' + m.id + (m.id === '全体成员' ? '（个人）' : '')}</button>) : <small>没有匹配的成员</small>}</div>}<MarkdownInput input={input} value={draft} busy={busy}
-          onPaste={pasteFiles} onBlur={() => setCompletion(null)}
+            onMouseDown={e => e.preventDefault()} onClick={() => mention(m)}>{m.command ? m.id : m.id === broadcastId ? broadcastLabel : '@' + m.id + (m.id === '全体成员' ? '（个人）' : '')}</button>) : <small>没有匹配的成员</small>}</div>}<MarkdownInput input={input} value={draft} busy={busy || parallelActive}
+          onPaste={parallelActive ? event => event.preventDefault() : pasteFiles} onBlur={() => setCompletion(null)}
           onLink={href => { if (findGuide(href) || /^(?:[A-Za-z]:[\\/]|\/)/.test(href)) setGuide(href); }}
           onEdit={(value,selection) => {setDraft(value); detectMention({value,selectionStart:selection.from,selectionEnd:selection.to});}}
           onKeyDown={e => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if (busy || e.defaultPrevented) return;
+            if (busy || parallelActive || e.defaultPrevented) return;
             if (completion && e.key === 'Escape') { setCompletion(null); return; }
             if (completion && options.length && ['ArrowDown','ArrowUp','Tab','Enter'].includes(e.key) && !e.shiftKey) {
               e.preventDefault(); e.stopPropagation();
@@ -927,14 +1083,19 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
               return;
             }
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); e.stopPropagation(); send(); } }}/>
-          <input type="file" aria-label="选择附件" ref={fileInput} hidden multiple onChange={e => {stageFiles(Array.from(e.target.files)); e.target.value='';}}/>
+          <input type="file" aria-label="选择附件" ref={fileInput} hidden multiple disabled={parallelActive} onChange={e => {if (!parallelActive) stageFiles(Array.from(e.target.files)); e.target.value='';}}/>
           <div className="compose-tools"><div className="compose-actions"><div className="file-tool" onBlur={e => {if (!e.currentTarget.contains(e.relatedTarget) && panel === 'files') setPanel('');}}
             onKeyDown={e => {if(e.key === 'Escape') {setPanel(''); e.currentTarget.querySelector('button').focus();}}}>
-            <button type="button" disabled={busy} className="icon" aria-label="附件操作" aria-expanded={panel === 'files'}
+            <button type="button" disabled={busy || parallelActive} className="icon" aria-label="附件操作" aria-expanded={panel === 'files'}
               onClick={() => setPanel(panel === 'files' ? '' : 'files')}><Plus size={18}/></button>
-            {panel === 'files' && <button className="file-option" onClick={() => {setPanel(''); fileInput.current.click();}}>添加文件</button>}</div><button className="mention" onClick={() => setPanel('mention')}><AtSign size={16}/> 点名成员</button></div>
-            <button className="primary" onClick={() => send()} disabled={busy || running || (!draft.trim())}><Send size={15}/>发送</button></div></div>
-        <div className="keys">Enter 发送 <span>·</span> Shift + Enter 换行</div></div>
+            {panel === 'files' && !parallelActive && <button className="file-option" onClick={() => {setPanel(''); fileInput.current.click();}}>添加文件</button>}</div><button className="mention" disabled={parallelActive} onClick={() => setPanel('mention')}><AtSign size={16}/> 点名成员</button></div>
+            <div className="compose-send-actions">
+              <button type="button" className="parallel-send" onClick={() => send(false,"parallel")}
+                title="点名前缀里的 AI 各自作答，不互相接力。私聊不支持并行。"
+                disabled={busy || room.status !== 'idle' || !canSendParallel}>并行发送</button>
+              <button className="primary" onClick={() => send()} disabled={busy || running || Boolean(dmProblem) || (!draft.trim())}><Send size={15}/>发送</button>
+            </div></div></div>
+        <div className="keys">{isDm && <span role="status">{dmProblem||'仅此浏览器可查看；清除站点数据后私聊记录无法恢复。'}</span>}Enter 发送 <span>·</span> Shift + Enter 换行</div></div>
     </main><aside className="details">{roster}</aside></div>
     {panel === 'report' && <RuntimeReport agents={agents} room={room} close={() => setPanel('settings')}/>}
     {panel === 'settings' && <RoomSettings room={room} openReport={() => setPanel('report')} close={() => setPanel('')}
@@ -954,7 +1115,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
       updated(await api(roomPath(id) + '/members/' + encodeURIComponent(editingMember.id) + '/model', values))}/>}
     {panel === 'log' && <RoomLog room={room} close={() => setPanel('')} openGuide={setGuide}/>}
     {panel === 'roster' && <Modal title="群聊信息" close={() => setPanel('')}>{roster}</Modal>}
-    {panel === 'mention' && <Modal title="点名成员" close={() => setPanel('')}><button className="member" onClick={() => mention({id:broadcastId})}><UsersRound size={18}/><strong>{broadcastLabel}</strong></button>{members.map((m,i) => <button className="member" key={m.id} onClick={() => mention(m)}><Avatar index={i} user={m.kind === 'human'}/><span><strong>{m.id}{m.id === '全体成员' && '（个人）'}</strong><small>{m.role}</small></span></button>)}</Modal>}
+    {panel === 'mention' && !parallelActive && <Modal title="点名成员" close={() => setPanel('')}>{!isDm && <button className="member" onClick={() => mention({id:broadcastId})}><UsersRound size={18}/><strong>{broadcastLabel}</strong></button>}{candidates.map((m,i) => <button className="member" key={m.id} onClick={() => mention(m)}><Avatar index={i} user={m.kind === 'human'}/><span><strong>{m.id}{m.id === '全体成员' && '（个人）'}</strong><small>{m.role}</small></span></button>)}</Modal>}
     {guide && <GuidePreview key={guide} roomId={room.id} file={guide} close={() => setGuide(null)} openGuide={setGuide}/>}
   </div>;
 }

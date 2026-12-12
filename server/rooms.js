@@ -1,3 +1,5 @@
+import {sealPrivate,openPrivate} from './private-view.js';
+import {privateDraft,privatePrefix} from '../shared/mentions.js';
 import {bindHost,withHostClaims,switchHost} from './dsh-host-client.js';
 import {randomUUID} from 'node:crypto';
 import {EventEmitter} from 'node:events';
@@ -14,7 +16,9 @@ import { parseMentions, mentionToken, mentionPrefix, replyTargets } from '../sha
 import { readGuide, saveWithGuides, secondInstructions, steward, stewardRole } from './steward.js';
 import { guideLink, roomGuide, memberRoster, markdownContract } from '../shared/guide-links.js';
 
-const storedRoom = data => ({codexPromptTimeoutMinutes:3,dshPromptTimeoutMinutes:3, ...JSON.parse(data)});
+const parallelTail='当前是独立并答模式：所有被＠的成员同时被点名，同时回答。请根据本轮开始前你可见的聊天记录，独立思考并回复。如需新建文件，请放在自己的第二工作目录；如需编辑已有文件，请先复制到自己的第二工作目录，再编辑副本，不要改动原文件。';
+const pendingSlot=s=>['waiting','responding'].includes(s.status);
+const storedRoom = data => ({codexPromptTimeoutMinutes:5,dshPromptTimeoutMinutes:3, ...JSON.parse(data)});
 
 // Profile fields are data, not Markdown, when inserted into an announcement.
 const literal = value => String(value).replace(/[^\S\r\n]*[\r\n]+[^\S\r\n]*/g, ' ').replace(/[\\`*_{}\[\]()<>!&]/g, '\\$&');
@@ -88,13 +92,20 @@ function newMember(input, cwd, members, defaultPermission, registry, roomId) {
   if (!registry.capabilities(provider,member).permissions && input.permission !== 'danger-full-access')
     throw new Error('此 Agent 不支持权限隔离；须明确选择完全访问才能添加');
   if(provider==="dsh-host") {member.hostBinding=bindHost(roomId,name,input.hostBindingId);member.cwd=directory(member.hostBinding.cwd);}
+  if(provider==="chatgpt") {
+    const chat=input.chatgptChat;
+    if(typeof chat?.id!=='string'||!chat.id.trim()||chat.id.length>200||
+       typeof chat.title!=='string'||!chat.title.trim()||chat.title.length>300)
+      throw new Error('请从「ChatGPT 原会话」列表中选择一个会话');
+    member.chatgptChat={id:chat.id.trim(),title:chat.title.trim(),kind:typeof chat.kind==='string'?chat.kind:''};
+  }
   checkAgentSettings(registry,member);
   return member;
 }
 function setJoinHistory(room, member, ids) {
   if (ids !== undefined) {
     if (!Array.isArray(ids) || ids.some(seq => !Number.isSafeInteger(seq) || seq < 1 ||
-      seq > room.messages.length || room.messages[seq - 1].author === 'system'))
+      seq > room.messages.length || (room.messages[seq - 1].author === 'system' || room.messages[seq-1].privateOwner)))
       throw new Error('请选择有效的历史群消息');
     member.joinHistory = {through:room.messages.length, selected:[...new Set(ids)]};
   }
@@ -122,9 +133,10 @@ function requestPrompt(room, member, attachmentOrigin) {
   let excerptBudget = 4000;
   const history = member.joinHistory;
   const selected = new Set(history?.selected);
-  const unread = room.messages.slice(member.cursor).filter(m => m.author !== 'system' &&
+  const unread = room.messages.slice(member.cursor).filter(m => !m.privateOwner && m.author !== 'system' && !(member.sessionId && member.cursor>0 && m.seq===member.parallelOwnSeq) &&
     (!history || m.seq > history.through || selected.has(m.seq)));
-  const origin = room.messages[room.deliverySeq - 1];
+  const candidate = room.messages[room.deliverySeq - 1];
+  const origin = candidate?.privateOwner ? null : candidate;
   const sequences = [origin?.seq, ...(room.queue ?? []).filter(item => item.id === member.id).map(item => item.seq)];
   const messages = unread.map(row => {
       const message = {seq:row.seq, sender:row.memberId ?? row.authorName ?? row.author,
@@ -177,12 +189,19 @@ export class Rooms {
     this.registry = registry;
     this.run = run ?? registry.run.bind(registry);
     this.deliveryDelay = deliveryDelay;
+    this.privateKeys = new Map();
     this.previews = new Map();
     this.previewEvents = new EventEmitter();
     this.controls = new Map();
     this.jobs = new Map();
     this.activeReplies = new Map();
+    this.parallelRuns = new Map();
     for (const room of this.all()) {
+      if(room.parallelRoundId){
+        const round=room.messages.find(m=>m.parallelRound?.id===room.parallelRoundId)?.parallelRound;
+        for(const slot of round?.slots??[])if(pendingSlot(slot)){slot.status='interrupted';slot.error='服务重启，未自动重试。';}
+        room.parallelRoundId=null;room.status='idle';this.save(room);
+      }
       if (room.status === 'waiting') {
         this.advance(room);
         this.save(room);
@@ -209,7 +228,7 @@ export class Rooms {
   clearPreview(id) {
     if (this.previews.delete(id)) this.previewEvents.emit('preview:'+id);
   }
-  async invoke(room, member, phase, prompt, options, sourceCallId = null) {
+  async invoke(room, member, phase, prompt, options, sourceCallId = null, parallel=null) {
     checkAgentSettings(this.registry,member);
     const adapter=this.registry.get(member.provider);
     const input=this.registry.capabilities(member.provider,member).resume ? member : {...member,sessionId:null,cursor:0};
@@ -218,7 +237,7 @@ export class Rooms {
       (roomId, memberId, phase, started, status, inputSession, prompt, provider, model, effort,sessionScope,sourceCallId,replacesSession)
       VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?,?,?,?)`)
       .run(room.id, member.id, phase, new Date().toISOString(), input.sessionId, prompt, member.provider, member.model, member.effort || '', scope,sourceCallId,member.replacingSession || null);
-    const active=this.registry.capabilities(member.provider,member).cancel && this.controls.has(room.id)
+    const active=!parallel && this.registry.capabilities(member.provider,member).cancel && this.controls.has(room.id)
       ? {runId:randomUUID(),memberId:member.id,controller:new AbortController()} : null;
     if (active) {
       this.activeReplies.set(room.id,active);
@@ -226,10 +245,11 @@ export class Rooms {
     }
     let result;
     try {
+      if(parallel)options={...options,signal:parallel.controller.signal};
       if (input.sessionId && member.sessionScope != null && member.sessionScope !== scope)
         throw Object.assign(new Error('会话存储位置已变更'),{code:'SESSION_NOT_FOUND'});
       if (['codex','dsh'].includes(member.provider)) options = {...options, promptTimeoutMs:room[member.provider+'PromptTimeoutMinutes'] * 60000};
-      if (member.provider === 'dsh' && phase !== 'handoff') {
+      if (member.provider === 'dsh' && !parallel && phase !== 'handoff') {
         options = {...options, onPreview:text => {
           if ((active && (this.activeReplies.get(room.id)!==active || active.controller.signal.aborted)) || this.previews.get(room.id)?.text === text) return;
           this.previews.set(room.id,{callId:Number(lastInsertRowid), member:member.id, text});
@@ -244,10 +264,22 @@ export class Rooms {
           return text;
         }};
       }
-      if(member.provider==="dsh-host") options={...options,roomId:room.id,turnKey:[phase,member.cursor,room.messages.findLast(m=>m.author!=="system")?.seq??0]};
-      result = await this.run(input, prompt, options);
+      if(member.provider==="dsh-host") options={...options,roomId:room.id,turnKey:[phase,member.cursor,room.messages.findLast(m=>!m.privateOwner&&m.author!=="system")?.seq??0]};
+      if(parallel?.localOnly){
+        const signal=parallel.controller.signal;
+        let stop;
+        try{
+          const aborted=new Promise((_,reject)=>{stop=()=>reject(signal.reason);signal.addEventListener('abort',stop,{once:true});});
+          result=await Promise.race([this.run(input,prompt,options),aborted]);
+        }finally{signal.removeEventListener('abort',stop);}
+      }else result = await this.run(input, prompt, options);
+      parallel?.controller.signal.throwIfAborted();
       active?.controller.signal.throwIfAborted();
     } catch (error) {
+      if(parallel?.controller.signal.aborted){
+        this.db.prepare("UPDATE member_calls SET status='cancelled',error=? WHERE id=?").run(parallel.localOnly?'已停止接收':'用户打断了本次调用',lastInsertRowid);
+        throw parallel.controller.signal.reason;
+      }
       if (active?.controller.signal.aborted) {
         this.db.prepare("UPDATE member_calls SET status='cancelled', error=? WHERE id=?").run('用户打断了本次调用',lastInsertRowid);
         room.queue=[]; room.pendingReply=null;
@@ -258,7 +290,7 @@ export class Rooms {
       }
       this.db.prepare("UPDATE member_calls SET status = 'failed', error = ? WHERE id = ?")
         .run(error.message || String(error), lastInsertRowid);
-      if (error.code === 'SESSION_NOT_FOUND' && input.sessionId) {
+      if (!parallel && error.code === 'SESSION_NOT_FOUND' && input.sessionId) {
         member.sessionRecovery={sessionId:member.sessionId, callId:Number(lastInsertRowid)};
         this.save(room);
         throw new Error('成员原会话不存在。点击重试将创建新会话并从头重放群消息。');
@@ -277,7 +309,7 @@ export class Rooms {
     if (result.imageInput && (member.imageInput?.model !== result.imageInput.model ||
         member.imageInput?.enabled !== result.imageInput.enabled)) {
       member.imageInput = result.imageInput;
-      saveWithGuides(room, () => this.save(room));
+      if(!parallel)saveWithGuides(room, () => this.save(room));
     }
     return {...result,callId:Number(lastInsertRowid)};
   }
@@ -316,7 +348,7 @@ export class Rooms {
     if (!Number.isInteger(limit) || limit < 1 || limit > 30) throw new Error('每轮回复上限应为 1–30');
     if (!Array.isArray(members)) throw new Error('成员列表格式错误');
     name = uniqueName(name, this.all().map(r => r.name));
-    const room = { id: name, name, cwd: directory(cwd), defaultPermission:defaultSandbox, codexPromptTimeoutMinutes:3, dshPromptTimeoutMinutes:3,
+    const room = { id: name, name, cwd: directory(cwd), defaultPermission:defaultSandbox, codexPromptTimeoutMinutes:5, dshPromptTimeoutMinutes:3,
       members: [], messages: [], limit, status: 'idle', target: null, count: 0 };
     const defaults = [{id:'用户', kind:'human'}, {id:'群管家', kind:'bot', role:stewardRole}];
     for (const input of members) room.members.push(newMember(input, room.cwd, [...defaults, ...room.members], defaultSandbox, this.registry, room.id));
@@ -476,6 +508,7 @@ export class Rooms {
     if (index < 0) throw new Error('仅可重置 AI 成员的上下文');
     const old = room.members[index];
     if(old.provider==="dsh-host" || values.provider==="dsh-host") throw Error("绑定的外部会话不能重置或替换，请使用新增成员");
+    if(old.provider==="chatgpt" || values.provider==="chatgpt") throw Error("绑定的 ChatGPT 原会话不能重置或替换，请移除成员后重新添加");
     const next = newMember({...old, name:old.id, ...values}, room.cwd,
       room.members.filter(m => m !== old), room.defaultPermission, this.registry);
     setJoinHistory(room, next, values.historyMessages ?? []);
@@ -566,7 +599,7 @@ export class Rooms {
       throw error;
     }
   }
-  post(id, value) {
+  post(id, value, owner=null) {
     const room = this.mutable(id);
     if (room.status === 'running') throw new Error('请等待当前回复完成');
     const human = room.members.find(m => m.kind === 'human');
@@ -576,6 +609,19 @@ export class Rooms {
     const files = value?.attachments ?? [];
     let text = raw === '' && (files.length || (target && (!Array.isArray(target) || target.length)))
       ? '' : required(raw, '消息', 24000);
+    const dm=privateDraft(text,room.members);
+    if(value?.mode==='parallel')return this.parallelPost(room,human,text,files,dm);
+    if(dm){
+      if(!owner?.key)throw Error('此浏览器没有私聊凭据');
+      if(files.length)throw Error('私聊不支持共享附件');
+      if(target!=null && target!==dm.id)throw Error('私聊收件人不一致');
+      if(room.status!=='idle')throw Error('请先结束或处理当前接力再私聊');
+      const recipient=room.members.find(m=>m.id===dm.id);recipient.privateIdentity??=randomUUID();
+      this.privateKeys.set(id,owner);
+      append(room,'user','',{privateCipher:sealPrivate(owner,dm.text),privateIdentity:recipient.privateIdentity,privateOwner:owner.id,privateTo:dm.id,memberId:human.id,wake_who:null});
+      room.queue=[{id:dm.id,seq:room.messages.length,sender:human.id}];this.advance(room);room.count=0;
+      this.save(room);this.start(room);return this.get(id);
+    }
     if (target === undefined) {
       const parsed = parseMentions(text, room.members);
 
@@ -602,9 +648,59 @@ export class Rooms {
     if (room.status === 'running') this.start(room);
     return this.get(id);
   }
-  retry(id) {
+  parallelPost(room,human,text,files,dm){
+    if(dm||room.status!=='idle')throw Error('请先结束当前接力，仅可对公开消息并行发送');
+    const {wake_who}=parseMentions(text,room.members);
+    const ids=this.targets(room,wake_who,human.id);
+    if(!ids.length||ids.some(id=>!room.members.some(m=>m.id===id&&m.kind==='ai')))throw Error('请在开头点名 AI 成员或全体成员');
+    if(files.length)text=[text,...this.saveAttachments(room.id,files)].filter(Boolean).join('\n');
+    const round={id:randomUUID(),slots:ids.map(id=>{const m=room.members.find(x=>x.id===id);return {memberId:id,runId:randomUUID(),status:'waiting',localOnly:!this.registry.capabilities(m.provider,m).cancel};})};
+    append(room,'user',text,{memberId:human.id,wake_who:ids,parallelRound:round});
+    const cutoff=room.messages.length;
+    room.parallelRoundId=round.id;room.status='running';this.save(room);
+    const snapshot={...room,deliverySeq:cutoff,queue:[]};
+    const tasks=round.slots.map(slot=>{
+      const run={controller:new AbortController(),localOnly:slot.localOnly,roomId:room.id,roundId:round.id,memberId:slot.memberId};
+      this.parallelRuns.set(slot.runId,run);
+      return Promise.resolve().then(()=>this.parallelAnswer(snapshot,cutoff,round.id,slot,run)).finally(()=>this.parallelRuns.delete(slot.runId));
+    });
+    const job=Promise.allSettled(tasks).finally(()=>{if(this.jobs.get(room.id)===job)this.jobs.delete(room.id)});
+    this.jobs.set(room.id,job);return this.get(room.id);
+  }
+  async parallelAnswer(snapshot,cutoff,roundId,slot,run){
+    const id=snapshot.id, member={...snapshot.members.find(m=>m.id===slot.memberId)};
+    const current=()=>{const room=this.get(id),round=room.messages[cutoff-1]?.parallelRound;
+      if(room.parallelRoundId!==roundId||round?.id!==roundId)return {};
+      return {room,round,state:round.slots.find(s=>s.runId===slot.runId)};};
+    let result,reply,error;
+    try{
+      run.controller.signal.throwIfAborted();
+      const {room,state}=current();if(!state||!pendingSlot(state))return;
+      state.status='responding';this.save(room);
+      const caps=this.registry.capabilities(member.provider,member);
+      const {prompt}=requestPrompt(snapshot,caps.resume?member:{...member,cursor:0,sessionId:null},this.attachmentOrigin);
+      result=await this.invoke(snapshot,member,'parallel',prompt+'\n'+parallelTail,undefined,null,run);
+      reply=parseReply(result.answer,snapshot.members);if(!reply)throw Error('成员返回了空回复');
+    }catch(e){error=e;}
+    const {room,round,state}=current();if(!state||!pendingSlot(state))return;
+    if(run.controller.signal.aborted)state.status='interrupted';
+    else if(error){state.status='failed';state.error=error.message||'回复失败';}
+    else{
+      append(room,member.id,reply.text,{memberId:member.id,wake_who:null,context:result.context??null,sourceCallId:result.callId,parallelRoundId:roundId});
+      state.status='completed';state.messageSeq=room.messages.length;
+      const actual=room.members.find(m=>m.id===slot.memberId);
+      Object.assign(actual,{sessionId:member.sessionId,sessionScope:member.sessionScope,cursor:cutoff,parallelOwnSeq:state.messageSeq});
+      if(member.imageInput)actual.imageInput=member.imageInput;
+      delete actual.replacingSession;delete actual.recoveryCallId;
+    }
+    if(!round.slots.some(pendingSlot)){room.parallelRoundId=null;room.status='idle';}
+    this.save(room);
+  }
+  retry(id,owner=null) {
     const room = this.mutable(id);
     if (room.status !== 'paused' || !room.target) throw new Error('没有待继续的交接');
+    const delivery=room.messages[room.deliverySeq-1];
+    if(delivery?.privateOwner){if(delivery.privateOwner!==owner?.id)throw Error('请用发送该私聊的浏览器继续');this.privateKeys.set(id,owner);}
     const m=room.members.find(m=>m.id===room.target);
     if (m?.sessionRecovery && m.sessionId===m.sessionRecovery.sessionId) {
       m.replacingSession=m.sessionId;
@@ -618,6 +714,12 @@ export class Rooms {
   }
   interrupt(id,{runId,memberId}={}) {
     const room=this.mutable(id), active=this.activeReplies.get(id);
+    if(room.parallelRoundId){
+      const run=this.parallelRuns.get(runId);
+      if(!run||run.roomId!==id||run.roundId!==room.parallelRoundId||run.memberId!==memberId||run.controller.signal.aborted)throw Error('该成员的本次并答已结束');
+      run.controller.abort(Object.assign(new Error('已停止本次回复'),{code:'USER_INTERRUPT'}));
+      return this.view(id);
+    }
     if (!active || room.status!=='running' || active.runId!==runId || active.memberId!==memberId || active.controller.signal.aborted)
       throw new Error('这次回复已结束、已被打断或不支持打断');
     active.controller.abort(Object.assign(new Error('用户已打断回复'),{code:'USER_INTERRUPT'}));
@@ -681,6 +783,22 @@ export class Rooms {
         this.advance(room);
         this.save(room);
         continue;
+      }
+      const dm=room.messages[room.deliverySeq-1];
+      if(dm?.privateOwner){
+        if(!member.privateIdentity || member.privateIdentity!==dm.privateIdentity){this.advance(room);this.save(room);continue;}
+        control.inFlight=true;
+        // Never put private text, previews or errors into the public native session or call audit.
+        const target={...member,sessionId:null,sessionScope:null,cursor:0};
+        const view=this.privateKeys.get(id);if(view?.id!==dm.privateOwner){this.pause(room,'请用原浏览器继续未完成的私聊');return;}
+        let body;
+        try{
+          checkAgentSettings(this.registry,target);
+          const out=await this.run(target,privatePrefix+'\n'+openPrivate(view,dm),{promptTimeoutMs:(room[member.provider+'PromptTimeoutMinutes']??(member.provider==='codex'?5:3))*60000});
+          body=out.answer?.trim(); if(!body)throw Error();
+        }catch{body='私聊未完成。请检查运行器；已经执行的工具不会回滚。'}
+        append(room,member.id,'',{privateCipher:sealPrivate(view,body),privateOwner:dm.privateOwner,privateTo:member.id,memberId:member.id,wake_who:null});
+        this.privateKeys.delete(id);this.advance(room);this.save(room);control.inFlight=false;continue;
       }
       control.inFlight = true;
       const caps=this.registry.capabilities(member.provider,member);

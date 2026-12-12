@@ -63,7 +63,7 @@ test('DSH group messages preserve member sessions after an app restart', {timeou
   const {id}=await api('','POST',{name:'DSH 群聊',cwd:root},201);
   const room='/by-name/'+encodeURIComponent(id);
   assert.equal((await api(room)).dshPromptTimeoutMinutes,3);
-  assert.equal((await api(room)).codexPromptTimeoutMinutes,3);
+  assert.equal((await api(room)).codexPromptTimeoutMinutes,5);
   for (const invalid of [0,61,1.5,null,'3']) await api(room+'/settings','PATCH',{codexPromptTimeoutMinutes:invalid},400);
   await api(room+'/settings','PATCH',{codexPromptTimeoutMinutes:6});
   for (const invalid of [0,61,1.5,null,'3']) await api(room+'/settings','PATCH',{dshPromptTimeoutMinutes:invalid},400);

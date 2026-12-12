@@ -1,4 +1,6 @@
+import {privateViewKey,openPrivate} from './private-view.js';
 import {availableHostPairs} from './dsh-host-client.js';
+import {listConversations, resolveChatBinding, startDebugMode} from './chatgpt-cdp.js';
 import http from 'node:http';
 import { mkdirSync, readFileSync, lstatSync } from 'node:fs';
 import { spawn } from 'node:child_process';
@@ -19,6 +21,12 @@ const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css
 let store;
 function json(res, status, value) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  if(value?.messages && Array.isArray(value.messages)){
+    const hidden=value.messages[value.deliverySeq-1]?.privateOwner;
+    value={...value,messages:value.messages.filter(m=>!m.privateOwner||m.privateOwner===res.privateView?.id).map(row=>{const {privateOwner,privateCipher,privateIdentity,...m}=row;return privateOwner?{...m,text:openPrivate(res.privateView,row)}:m})};
+    for(const field of ['members','formerMembers']) if(Array.isArray(value[field]))value[field]=value[field].map(({privateIdentity,...member})=>member);
+    if(hidden && hidden!==res.privateView?.id){value.target=null;value.deliverySeq=null;value.deliverySender=null;value.queue=[];delete value.activeReply;}
+  }
   res.end(JSON.stringify(value));
 }
 async function body(req, limit = 160000) {
@@ -38,6 +46,7 @@ const server = http.createServer(async (req, res) => {
       (req.headers.origin && req.headers.origin !== 'http://' + host)) {
     return json(res, 403, { error: '仅允许本机同源访问' });
   }
+  res.privateView=privateViewKey(req.headers['x-private-view']);
   const path = new URL(req.url, 'http://' + host).pathname;
   try {
     const agentModels = path.match(/^\/api\/rooms\/agents\/([a-z0-9-]+)\/models$/);
@@ -66,6 +75,12 @@ const server = http.createServer(async (req, res) => {
     if (path === '/api/rooms' && req.method === 'POST') return json(res, 201, store.create(await body(req)));
     const hostPairs=path.match(/^\/api\/rooms\/by-name\/([^/]+)\/dsh-host-pairs$/);
     if(hostPairs && req.method==='GET'){const id=decodeURIComponent(hostPairs[1]);store.get(id);return json(res,200,availableHostPairs(id));}
+    const chatgptChats=path.match(/^\/api\/rooms\/by-name\/([^/]+)\/chatgpt-chats$/);
+    if(chatgptChats && req.method==='GET'){
+      store.get(decodeURIComponent(chatgptChats[1]));
+      return json(res,200,await listConversations());
+    }
+    if(path==='/api/rooms/chatgpt-start' && req.method==='POST') return json(res,200,await startDebugMode());
     const previewRoute = path.match(/^\/api\/rooms\/by-name\/([^/]+)\/preview$/);
     if (previewRoute && req.method === 'GET') {
       const id = decodeURIComponent(previewRoute[1]);
@@ -158,11 +173,15 @@ const server = http.createServer(async (req, res) => {
         }
         if (action === 'uploads') return json(res,201,store.saveAttachments(id,input.attachments));
         if (action === 'report') return json(res, 200, await runtimeReport(store, id, input.member, input.live === true));
-        if (action === 'messages') return json(res, 202, store.post(id, input));
-        if (action === 'members') return json(res, 201, store.addMember(id, input));
+        if (action === 'messages') return json(res, 202, store.post(id, input,res.privateView));
+        if (action === 'members') {
+          // ChatGPT 原会话在服务端解析绑定，避免客户端伪造标题或提交失效会话。
+          if (input?.provider === 'chatgpt') input.chatgptChat = await resolveChatBinding(input.chatgptChatId);
+          return json(res, 201, store.addMember(id, input));
+        }
         if (action === 'interrupt') return json(res, 200, store.interrupt(id,input));
         if (action === 'pause') return json(res, 200, store.manualPause(id));
-        if (action === 'retry') return json(res, 202, store.retry(id));
+        if (action === 'retry') return json(res, 202, store.retry(id,res.privateView));
       }
     }
     if (req.method === 'GET' && (path === '/' || /^\/assets\/[\w.-]+$/.test(path))) {

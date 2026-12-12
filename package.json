@@ -12,9 +12,9 @@
     "install:dsh": "npm run pack:dsh && dsh plugin --profile web add ./dsh-ai-chat-room-0.1.1.tgz",
     "start": "node server/main.js",
     "prestart": "npm run build",
-    "test": "node --test test/rooms.test.js test/broadcast.test.js test/codex-delete.test.js test/agents.test.js test/base-agent-integration.test.js test/dsh.test.js test/dsh-live-preview.test.js test/dsh-host-turn.test.js test/dsh-plugin.test.js",
+    "test": "node --test test/parallel.test.js test/rooms.test.js test/broadcast.test.js test/codex-delete.test.js test/agents.test.js test/base-agent-integration.test.js test/dsh.test.js test/dsh-live-preview.test.js test/dsh-host-turn.test.js test/dsh-plugin.test.js test/chatgpt.test.js",
     "test:dsh-host": "npm run build && node --test test/dsh-host-web.test.js",
-    "test:web": "npm run build && node --test test/web.test.js test/markdown.test.js",
+    "test:web": "npm run build && node --test test/web.test.js test/markdown.test.js test/private-messages.test.js test/parallel-web.test.js",
     "test:attachments": "npm run build && node --test test/attachments.test.js test/image-delivery.test.js",
     "test:codex": "node test/live.js"
   },

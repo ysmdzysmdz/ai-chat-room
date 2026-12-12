@@ -57,3 +57,18 @@ export function replyTargets(text, members) {
   for (const id of suffix) ids.add(id);
   return ids.size>1 ? [...ids] : [...ids][0] ?? null;
 }
+
+export const privatePrefix='(这是条私聊消息,该消息不会被其他成员看到)';
+export function privateDraft(text,members){
+  if(!/^\/私聊(?:\s|$)/u.test(text))return null;
+  if(!/^\/私聊\s+/u.test(text))throw Error('用法：/私聊 @成员 正文');
+  const body=text.slice(3).trimStart(),{ids,end}=mentionPrefix(body,members);
+  if(ids.length!==1||body[end]==='@'||ids[0]===broadcastId||!members.some(m=>m.kind==='ai'&&m.id===ids[0]))throw Error('私聊必须在开头点名一位 AI 成员，不可点名多人或全体。');
+  const content=body.slice(end).trim();
+  if(!content)throw Error('请输入私聊正文。');
+  const recipient=members.find(m=>m.id===ids[0]);
+  if(recipient?.provider==='dsh-host')throw Error('原 Host 会话与公开发言共用上下文，不能安全私聊；请选择独立运行的成员。');
+  if(recipient?.provider==='chatgpt')throw Error('ChatGPT 原会话与公开发言共用上下文，不能安全私聊；请选择独立运行的成员。');
+  if(/附件-[^\s/\\]+[/\\]/u.test(content))throw Error('已上传到共享工作目录的文件不能作为私聊附件。');
+  return {id:ids[0],text:content};
+}

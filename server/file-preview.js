@@ -1,3 +1,4 @@
+import {homedir} from 'node:os';
 import { constants } from 'node:fs';
 import { open, opendir, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -15,7 +16,7 @@ function sharedImagePath(room, candidate) {
   const windows = process.platform === 'win32';
   const literal = (windows ? candidate.replaceAll('\\', '/') : candidate).replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
   const mention = new RegExp('(?:^|[\\s"\'(<（，：\x60])' + literal + '(?=$|[\\s"\'）)>，。！？\x60])', windows ? 'iu' : 'u');
-  return room.messages.some(m => m.author === 'user' && mention.test(windows ? m.text.replaceAll('\\', '/') : m.text));
+  return room.messages.some(m => !m.privateOwner && m.author === 'user' && mention.test(windows ? m.text.replaceAll('\\', '/') : m.text));
 }
 
 export async function readLocalPreview(room, path, imageOnly) {
@@ -27,6 +28,11 @@ export async function readLocalPreview(room, path, imageOnly) {
   const sharedImage = !matches.length && sharedImagePath(room, candidate);
   if (!matches.length && !sharedImage) throw new Error('文件位于当前群的工作目录之外');
   const target = await realpath(candidate);
+  // Native runner homes include transcripts, credentials and debug logs, not shareable workspaces.
+  for (const reserved of [process.env.CODEX_HOME||join(homedir(),'.codex'),process.env.DSH_HOME||join(homedir(),'.dsh')]){
+    const actual=await realpath(reserved).catch(()=>resolve(reserved));
+    if(within(actual,target))throw Error('不能通过群聊预览运行器数据目录');
+  }
   const allowed = await Promise.all(matches.map(root => realpath(root)));
   if (!sharedImage && !allowed.some(root => within(root, target))) throw new Error('文件位于当前群的工作目录之外');
   if (!sharedImage && !imageOnly && (await stat(target)).isDirectory()) {

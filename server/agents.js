@@ -2,6 +2,7 @@ import {defineAgent,agentCapabilities,AgentError} from './base-agent.js';
 import {codexAgent} from './codex.js';
 import {dshHostAgent} from './dsh-host-client.js';
 import {dshAgent} from './dsh.js';
+import {chatgptAgent} from './chatgpt.js';
 
 export const defaultAgentId = 'codex';
 
@@ -56,7 +57,7 @@ export function createAgentRegistry(adapters, planned = []) {
   };
 }
 
-export const agentRegistry = createAgentRegistry([codexAgent,dshAgent,dshHostAgent], [
+export const agentRegistry = createAgentRegistry([codexAgent,dshAgent,dshHostAgent,chatgptAgent], [
   {id:'claude',name:'Claude'}
 ]);
 export const agentCatalog = agentRegistry.catalog;

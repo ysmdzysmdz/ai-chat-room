@@ -68,6 +68,7 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   const dshModel='["fixture","pro"]';
   await page.route('**/api/rooms/agents/dsh/models', route=>route.fulfill({json:[{id:dshModel,name:'Fixture / Pro'}]}));
   await page.getByRole('button',{name:'添加成员',exact:true}).click();
+  await expect(page.getByLabel('入群前可见的消息')).toHaveValue('none');
   await page.getByLabel('Agent 类型').selectOption('dsh');
   await page.getByRole('button',{name:/添加第三方模型/}).click();
   const registration=page.getByRole('dialog',{name:'DSH 运行器设置'});
@@ -209,7 +210,7 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await page.getByRole('button', {name:'群聊设置'}).click();
   await expect(page.getByLabel('成员默认权限')).toHaveValue('workspace-write');
   await expect(page.getByLabel('DSH 首段正文超时（分钟）')).toHaveValue('3');
-  await expect(page.getByLabel('Codex 首段正文超时（分钟）')).toHaveValue('3');
+  await expect(page.getByLabel('Codex 首段正文超时（分钟）')).toHaveValue('5');
   await page.getByLabel('Codex 首段正文超时（分钟）').fill('6');
   await page.getByLabel('DSH 首段正文超时（分钟）').fill('8');
   await page.getByLabel('成员默认权限').selectOption('read-only');
@@ -221,6 +222,8 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await page.route('**/api/rooms/agents/codex/models', r => r.fulfill({json:[{id:'fixture-adapter-model',efforts:['low']}]}));
   await page.getByRole('button', { name: '添加成员' }).click();
   await expect(page.getByLabel('模型', {exact:true}).locator('option').filter({hasText:'fixture-adapter-model'})).toHaveCount(1);
+  await expect(page.getByLabel('入群前可见的消息')).toHaveValue('none');
+  await page.getByLabel('入群前可见的消息').selectOption('all');
   await expect(page.getByLabel('成员权限')).toHaveValue('read-only');
   await page.getByLabel('成员权限').selectOption('workspace-write');
   await page.getByLabel('成员名称').fill('测试');

@@ -217,7 +217,7 @@ export async function sessionContext(sessionId, since, home = process.env.CODEX_
   return null;
 }
 
-export async function runCodex(member, prompt, {images = [], promptTimeoutMs = 180000, signal} = {}) {
+export async function runCodex(member, prompt, {images = [], promptTimeoutMs = 300000, signal} = {}) {
   if (signal?.aborted) throw new AgentError('CANCELLED','已打断回复');
   if (!images.length) return runCodexTurn(member, prompt, [], promptTimeoutMs, signal);
   const dir = await mkdtemp(join(resolve(tmpdir()), 'room-images-')).catch(() => {
