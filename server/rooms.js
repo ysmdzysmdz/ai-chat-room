@@ -1,3 +1,4 @@
+import {bindHost,withHostClaims,switchHost} from './dsh-host-client.js';
 import {randomUUID} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 import { decodeFiles } from './attachments.js';
@@ -77,7 +78,7 @@ function checkAgentSettings(registry, member) {
   if (!caps.models && member.model) throw new Error('此 Agent 不支持指定模型');
   if (!caps.efforts && member.effort) throw new Error('此 Agent 不支持指定思考程度');
 }
-function newMember(input, cwd, members, defaultPermission, registry) {
+function newMember(input, cwd, members, defaultPermission, registry, roomId) {
   const provider = input.provider ?? defaultAgentId;
   registry.get(provider);
   const name = uniqueName(input.name, members.map(m => m.id), true);
@@ -86,6 +87,7 @@ function newMember(input, cwd, members, defaultPermission, registry) {
     effort: modelId(input.effort ?? ''), model: modelId(input.model ?? '', provider), sessionId: null, cursor: 0 };
   if (!registry.capabilities(provider,member).permissions && input.permission !== 'danger-full-access')
     throw new Error('此 Agent 不支持权限隔离；须明确选择完全访问才能添加');
+  if(provider==="dsh-host") {member.hostBinding=bindHost(roomId,name,input.hostBindingId);member.cwd=directory(member.hostBinding.cwd);}
   checkAgentSettings(registry,member);
   return member;
 }
@@ -242,6 +244,7 @@ export class Rooms {
           return text;
         }};
       }
+      if(member.provider==="dsh-host") options={...options,roomId:room.id,turnKey:[phase,member.cursor,room.messages.findLast(m=>m.author!=="system")?.seq??0]};
       result = await this.run(input, prompt, options);
       active?.controller.signal.throwIfAborted();
     } catch (error) {
@@ -316,7 +319,7 @@ export class Rooms {
     const room = { id: name, name, cwd: directory(cwd), defaultPermission:defaultSandbox, codexPromptTimeoutMinutes:3, dshPromptTimeoutMinutes:3,
       members: [], messages: [], limit, status: 'idle', target: null, count: 0 };
     const defaults = [{id:'用户', kind:'human'}, {id:'群管家', kind:'bot', role:stewardRole}];
-    for (const input of members) room.members.push(newMember(input, room.cwd, [...defaults, ...room.members], defaultSandbox, this.registry));
+    for (const input of members) room.members.push(newMember(input, room.cwd, [...defaults, ...room.members], defaultSandbox, this.registry, room.id));
     room.members.push(...defaults);
     const paths = [];
     if (this.cache) {
@@ -328,18 +331,18 @@ export class Rooms {
       }
     }
     if (members.length) welcome(room, room.members.filter(m => m.kind === 'ai'));
-    createDirectories(paths, () => saveWithGuides(room, () => this.db.prepare('INSERT INTO rooms VALUES (?, ?)').run(name, JSON.stringify(room))));
+    withHostClaims(room.id,room.members,()=> createDirectories(paths, () => saveWithGuides(room, () => this.db.prepare('INSERT INTO rooms VALUES (?, ?)').run(name, JSON.stringify(room)))));
     return room;
   }
   addMember(id, input) {
     const room = this.mutable(id);
     if (room.status === 'running') throw new Error('请等待当前回复完成');
-    const member = newMember(input, room.cwd, room.members, room.defaultPermission, this.registry);
+    const member = newMember(input, room.cwd, room.members, room.defaultPermission, this.registry, room.id);
     setJoinHistory(room, member, input.historyMessages);
     if (this.cache) member.secondWorkspace = join(this.cache, room.name, member.id);
     room.members.push(member);
     welcome(room, [member]);
-    createDirectories(this.cache ? [member.secondWorkspace] : [], () => saveWithGuides(room, () => this.save(room)));
+    withHostClaims(room.id,[member],()=> createDirectories(this.cache ? [member.secondWorkspace] : [], () => saveWithGuides(room, () => this.save(room))));
     return room;
   }
   manageable(id) {
@@ -350,9 +353,13 @@ export class Rooms {
   setDefaultPermission(id, permission) {
     return this.updateSettings(id,{defaultPermission:permission});
   }
-  updateSettings(id,{defaultPermission, dshPromptTimeoutMinutes, codexPromptTimeoutMinutes}) {
+  updateSettings(id,{limit, defaultPermission, dshPromptTimeoutMinutes, codexPromptTimeoutMinutes}) {
     const room = this.manageable(id);
-    if (defaultPermission === undefined && dshPromptTimeoutMinutes === undefined && codexPromptTimeoutMinutes === undefined) throw new Error('请选择要修改的群聊设置');
+    if (limit === undefined && defaultPermission === undefined && dshPromptTimeoutMinutes === undefined && codexPromptTimeoutMinutes === undefined) throw new Error('请选择要修改的群聊设置');
+    if (limit !== undefined) {
+      if (!Number.isInteger(limit) || limit < 1 || limit > 30) throw new Error('每轮回复上限应为 1–30');
+      room.limit = limit;
+    }
     if (defaultPermission !== undefined) room.defaultPermission = sandboxMode(defaultPermission);
     for (const [provider,value] of Object.entries({dsh:dshPromptTimeoutMinutes,codex:codexPromptTimeoutMinutes})) {
       if (value === undefined) continue;
@@ -417,6 +424,7 @@ export class Rooms {
     const member = room.members.find(m => m.id === memberId);
     if (!member) throw new Error('成员不存在');
     if (remove && member.kind !== 'ai') throw new Error('仅可移除 AI 成员');
+    if (!remove && values.switchHost) return switchHost(id,member,values.switchHost,()=>this.save(room));
     const oldPath = member.secondWorkspace;
     let logId;
     let newPath;
@@ -467,6 +475,7 @@ export class Rooms {
     const index = room.members.findIndex(m => m.id === memberId && m.kind === 'ai');
     if (index < 0) throw new Error('仅可重置 AI 成员的上下文');
     const old = room.members[index];
+    if(old.provider==="dsh-host" || values.provider==="dsh-host") throw Error("绑定的外部会话不能重置或替换，请使用新增成员");
     const next = newMember({...old, name:old.id, ...values}, room.cwd,
       room.members.filter(m => m !== old), room.defaultPermission, this.registry);
     setJoinHistory(room, next, values.historyMessages ?? []);

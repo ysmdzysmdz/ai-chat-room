@@ -1,0 +1,12 @@
+import {mkdir,writeFile} from 'node:fs/promises';
+import {randomBytes,randomUUID} from 'node:crypto';
+import {dirname,isAbsolute} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {validatePair} from './dsh-host-plugin.js';
+const [file,roomId,memberId,sessionId,cwd,port='4329']=process.argv.slice(2);
+if(!file||!isAbsolute(file)||!cwd||!isAbsolute(cwd))throw Error('Usage: node server/dsh-host-pair.js ABS_PRIVATE_FILE ROOM MEMBER DSH_SESSION_ID ABS_ORIGINAL_CWD [PORT]');
+const cfg=validatePair({roomId,memberId,sessionId,cwd,port:Number(port),bindingId:randomUUID(),token:randomBytes(32).toString('hex')});
+await mkdir(dirname(file),{recursive:true,mode:0o700});
+await writeFile(file,JSON.stringify(cfg,null,2),{flag:'wx',mode:0o600});
+console.log('Pairing saved (token not printed). Merge this row into the original Host profile overlay:');
+console.log('- insert:\n    - id: ai-chat-room-host\n      name: '+JSON.stringify(fileURLToPath(new URL('./dsh-host-plugin.js',import.meta.url)).replaceAll('\\','/')));

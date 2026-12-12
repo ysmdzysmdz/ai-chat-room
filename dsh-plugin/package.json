@@ -1,0 +1,10 @@
+{
+  "name": "dsh-ai-chat-room",
+  "version": "0.1.1",
+  "description": "Send the current DSH Web session to a local ai-chat-room member picker",
+  "type": "module",
+  "main": "index.js",
+  "files": ["*.js", "cordis.patch.yml"],
+  "engines": { "node": ">=24", "dsh": ">=0.2.2-rc.5 <0.3.0" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

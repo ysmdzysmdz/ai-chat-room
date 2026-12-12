@@ -11,7 +11,7 @@ async function expectRoomActionsAboveMembers(container) {
   const heading = container.getByRole('heading', {name:/^群成员/});
   await expect(heading).toBeVisible();
   const headingBox = await heading.boundingBox();
-  for (const name of ['群聊资料', '群聊设置', '群聊日志']) {
+  for (const name of ['群聊资料', '群聊设置', '群聊日志', '第二目录']) {
     const button = container.getByRole('button', {name, exact:true});
     await expect(button).toBeVisible();
     const box = await button.boundingBox();
@@ -21,10 +21,11 @@ async function expectRoomActionsAboveMembers(container) {
 
 test('create a room, persist a note, add a member and mention them on mobile', async t => {
   const data = await mkdtemp(join(tmpdir(), 'ai-chat-web-'));
-  const roomDirectory = join(data, '群聊 项目');
+  const home = join(data, 'home');
+  const roomDirectory = join(home, '群聊 项目');
   const memberDirectory = join(roomDirectory, '成员 项目');
   await mkdir(memberDirectory, { recursive: true });
-  await writeFile(join(data, '普通文件.txt'), '');
+  await writeFile(join(home, '普通文件.txt'), '');
   const server = spawn(process.execPath, ['--input-type=module', '-e', [
     `import { start } from ${JSON.stringify(new URL('../server/main.js', import.meta.url).href)};`,
     "import {existsSync} from 'node:fs';",
@@ -46,7 +47,7 @@ test('create a room, persist a note, add a member and mention them on mobile', a
     "  return { sessionId: member.id, context:{used:800,capacity:10000}, answer: JSON.stringify(answer) };",
     "});"
   ].join('\n')], {
-    cwd: data, env: { ...process.env, PORT: '0', CHAT_ROOM_DATA: data }, windowsHide: true
+    cwd: data, env: { ...process.env, HOME: home, USERPROFILE: home, PORT: '0', CHAT_ROOM_DATA: data }, windowsHide: true
   });
   t.after(async () => {
     if (server.exitCode === null) {
@@ -168,7 +169,7 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await page.getByLabel('群聊名称').fill('界面验收 #1%');
   const directoryField = page.getByRole('button', { name: /^工作目录/ });
   const picker = page.getByRole('dialog', { name: '选择工作目录' });
-  await expect(directoryField).toContainText(data);
+  await expect(directoryField.locator('code')).toHaveText(home);
   await directoryField.click();
   await picker.getByRole('button', { name: '群聊 项目' }).click();
   await expect(picker.getByRole('button', { name: '成员 项目' })).toBeVisible();
@@ -188,6 +189,10 @@ test('create a room, persist a note, add a member and mention them on mobile', a
   await expect(page.locator('article').getByText('验收记录', { exact:true })).toBeVisible();
   await page.reload();
   await expect(page.locator('article').getByText('验收记录', { exact:true })).toBeVisible();
+  await page.getByRole('button', { name: '新建群聊' }).click();
+  await expect(directoryField.locator('code')).toHaveText(roomDirectory);
+  await page.keyboard.press('Escape');
+  await expect(directoryField).toBeHidden();
   for (const width of [1630,950]) {
     await page.setViewportSize({width,height:888});
     await expectRoomActionsAboveMembers(page.locator('aside.details'));
@@ -198,7 +203,7 @@ test('create a room, persist a note, add a member and mention them on mobile', a
     }));
     assert.ok(geometry.top<=50);
     assert.ok(geometry.actions.every(b=>b.right<=geometry.edge));
-    if(width===1630) assert.equal(new Set(geometry.actions.map(b=>b.y)).size,1);
+    assert.equal(new Set(geometry.actions.map(b=>b.y)).size,2);
   }
   await page.setViewportSize(originalWidth);
   await page.getByRole('button', {name:'群聊设置'}).click();

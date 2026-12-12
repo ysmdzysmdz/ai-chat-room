@@ -747,3 +747,16 @@ test('forced interrupt is exact per call, discards late results, ends relay and 
   store.post(roomId,'普通消息');store.post(roomId,'@乙 新工作');await store.jobs.get(roomId);
   assert.deepEqual(turns,['甲','甲','乙']);assert.equal(store.get(roomId).messages.at(-1).text,'新的回复');
 });
+
+test('群聊设置可单独修改每轮最多回复数', t => {
+  const store = new Rooms(':memory:', async () => {});
+  t.after(() => store.db.close());
+  const {id} = store.create({name:'上限测试', cwd:process.cwd()});
+  for (const limit of [1,30]) {
+    store.updateSettings(id,{limit});
+    assert.equal(store.get(id).limit,limit);
+  }
+  for (const limit of [0,31,1.5,null]) assert.throws(()=>store.updateSettings(id,{limit}),/每轮回复上限/);
+  store.updateSettings(id,{dshPromptTimeoutMinutes:7});
+  assert.equal(store.get(id).limit,30);
+});

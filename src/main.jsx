@@ -1,6 +1,7 @@
 import MarkdownInput from './MarkdownInput.jsx';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { createRoot } from 'react-dom/client';
 import { maxFiles, maxFileBytes, maxTotalBytes, attachmentLimitHint } from '../shared/attachments.js';
 import { broadcastId, broadcastLabel, mentionPrefix, mentionToken, parseMentions } from '../shared/mentions.js';
@@ -140,7 +141,9 @@ function chatUrl(url, key) {
   } catch { return ''; }
 }
 const MarkdownBody = React.memo(function MarkdownBody({text, roomId, openGuide}) {
+  const [image,setImage] = useState(null);
   const components = useMemo(() => ({
+    table: ({children}) => <div className="md-table"><table>{children}</table></div>,
     a: ({href, children}) => {
       const guide = findGuide(href);
       const file = guide ? href : localPath(href);
@@ -155,12 +158,31 @@ const MarkdownBody = React.memo(function MarkdownBody({text, roomId, openGuide})
     img: ({src, alt}) => {
       if (!src) return <span className="md-image-label">[图片{alt ? '：' + alt : ''}]</span>;
       const path = localPath(src);
-      return <img className="preview-image" src={path ? previewUrl(roomId, path) + '&image=1' : src}
-        alt={alt || '图片'} loading="lazy" referrerPolicy="no-referrer"/>;
+      const url = path ? previewUrl(roomId, path) + '&image=1' : src;
+      return <button type="button" className="image-trigger" title="查看原图" onClick={event=>{
+        event.preventDefault();
+        event.stopPropagation();
+        setImage({url, name:path?.split(/[\\/]/).pop() || alt || '图片'});
+      }}><img className="preview-image" src={url}
+        alt={alt || '图片'} loading="lazy" referrerPolicy="no-referrer"/></button>;
     }
   }), [roomId, openGuide]);
-  return <div className="body markdown-body"><Markdown skipHtml remarkPlugins={[preservePathPercents]} urlTransform={chatUrl} components={components}>{text}</Markdown></div>;
+  return <><div className="body markdown-body"><Markdown skipHtml remarkPlugins={[remarkGfm,preservePathPercents]} urlTransform={chatUrl} components={components}>{text}</Markdown></div>
+    {image && <Modal title={image.name} close={()=>setImage(null)} className="guide-dialog image-dialog">
+      <ImageViewer src={image.url} name={image.name}/>
+    </Modal>}</>;
 });
+function ImageViewer({src,name}) {
+  const [actual,setActual] = useState(false);
+  const label = actual ? '适应侧栏宽度' : '查看原始尺寸';
+  return <div className="guide-content image-viewport">
+    <button type="button" className="image-zoom" aria-pressed={actual} title={label} aria-label={label}
+      onClick={()=>setActual(!actual)}>
+      <img className="preview-image" src={src} alt={name} referrerPolicy="no-referrer"
+        onLoad={({currentTarget:img})=>img.closest('dialog').style.setProperty('--picture-width',img.naturalWidth+'px')}/>
+    </button>
+  </div>;
+}
 function GuidePreview({roomId, file:initialFile, close}) {
   const [history,setHistory] = useState([initialFile]);
   const file = history.at(-1);
@@ -197,7 +219,7 @@ function GuidePreview({roomId, file:initialFile, close}) {
     };
   }, [roomId, file]);
   const name = findGuide(file)?.file ?? file.split(/[\\/]/).pop();
-  return <Modal title={name} close={close} className="guide-dialog">
+  return <Modal title={name} close={close} className={preview?.imageUrl ? 'guide-dialog image-dialog' : 'guide-dialog'}>
     <div className="guide-content">
       {history.length > 1 && <button onClick={() => setHistory(previous => previous.slice(0,-1))}>返回上一级</button>}
       {error ? <p role="alert" className="error">{error}</p> : !preview ? <p role="status">正在读取…</p> :
@@ -205,7 +227,7 @@ function GuidePreview({roomId, file:initialFile, close}) {
           <button key={item.path} onClick={() => openGuide(item.path)}>
             {item.directory ? <Folder size={18}/> : <FileText size={18}/>} {item.name}
           </button>) : <p>空文件夹</p>}</div> :
-        preview.imageUrl ? <img className="preview-image" src={preview.imageUrl} alt={name}/> :
+        preview.imageUrl ? <ImageViewer src={preview.imageUrl} name={name}/> :
         /\.(md|markdown)$/i.test(name) ? <MarkdownBody text={preview.text} roomId={roomId} openGuide={openGuide}/> : <pre>{preview.text}</pre>}
     </div>
   </Modal>;
@@ -393,7 +415,51 @@ function ProviderForm({mode,preset,root,close,refresh,busy,setBusy}) {
   </form>;
 }
 
-function Setup({ type, cwd, close, save, agents = [], member, defaultPermission, messages = [] }) {
+function HostPicker({roomId}) {
+  const [rows,setRows] = useState([]);
+  const [selected,setSelected] = useState('');
+  const [error,setError] = useState('');
+  const [revision,refresh] = useState(0);
+  useEffect(() => {
+    let active = true;
+    async function load() {
+      try {
+        const data = await api(roomPath(roomId)+'/dsh-host-pairs');
+        if (!active) return;
+        setRows(data);
+        setSelected(id => data.some(row => row.bindingId === id) ? id : '');
+        setError('');
+      } catch (e) {
+        if (active) setError(e.message);
+      }
+    }
+    load();
+    const timer = setInterval(load, 4000);
+    return () => { active = false; clearInterval(timer); };
+  }, [roomId,revision]);
+  const current = rows.find(p => p.bindingId === selected);
+  return <section className="host-guide">
+    <p>在想要加入的 DSH 会话里输入 <code>/ai-chat-room</code>，会话会自动出现在这里。</p>
+    <div className="host-heading"><label htmlFor="host-session">待添加的会话</label>
+      <button type="button" onClick={()=>refresh(n=>n+1)}>刷新</button>
+    </div>
+    <select id="host-session" name="hostBindingId" required value={selected} onChange={e=>setSelected(e.target.value)}>
+      <option value="" disabled>{rows.length ? '选择原会话' : '等待 DSH 登记会话…'}</option>
+      {rows.map(p=><option key={p.bindingId} value={p.bindingId}>{p.memberId || p.title || p.cwd} · {p.sessionId}</option>)}
+    </select>
+    {error && <p role="alert" className="error">{error}</p>}
+    {current && <p>工作目录：{current.cwd}{current.memberId && '（旧版配对，成员名须为「'+current.memberId+'」）'}</p>}
+    <details>
+      <summary>首次使用？安装 DSH 插件</summary>
+      <p>在 ai-chat-room 项目目录运行一次，完成后重启 DSH Web。</p>
+      <pre><code>npm run install:dsh</code></pre>
+      <p>每个会话可绑定一名群成员。在 DSH 输入 <code>/ai-chat-room off</code> 可撤销或解除绑定，之后可重新登记。Desktop 尚未验证。</p>
+    </details>
+    <small>沿用原会话的模型、工具和审批。群友看不到原历史，但回复可能引用其中的内容。</small>
+  </section>;
+}
+
+function Setup({ type, roomId, cwd, close, save, agents = [], member, defaultPermission, messages = [] }) {
   const [historyMode, setHistoryMode] = useState(type === 'reset' ? 'none' : 'all');
   const [selectedMessages, setSelectedMessages] = useState([]);
   const group = type === 'room';
@@ -421,7 +487,7 @@ function Setup({ type, cwd, close, save, agents = [], member, defaultPermission,
   const selected = models.find(m => m.id === model);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [directory, setDirectory] = useState(cwd);
+  const [directory, setDirectory] = useState(() => group ? localStorage.getItem('lastRoomCwd') || cwd : cwd);
   const [pickingDirectory, setPickingDirectory] = useState(false);
   const directoryButton = useRef(null);
 
@@ -450,7 +516,9 @@ function Setup({ type, cwd, close, save, agents = [], member, defaultPermission,
     {!editing && <label>{group ? '群聊名称' : '成员名称'}<input name="name" defaultValue={member?.id} required maxLength={group ? 60 : 30} autoFocus/></label>}
     {!group && !editing && <><label>Agent 类型<select name="provider" value={provider} onChange={e => { setProvider(e.target.value); setModel(''); }}>
       {agents.map(a => <option key={a.id} value={a.id} disabled={!a.available}>{a.name}{a.available ? '' : '（尚未接入）'}</option>)}
-    </select></label><label>简介<textarea name="role" defaultValue={member?.role} maxLength={500} rows="3"/></label></>}
+    </select></label>
+    {provider === 'dsh-host' && type === 'member' && <HostPicker roomId={roomId}/>}
+    <label>简介<textarea name="role" defaultValue={member?.role} maxLength={500} rows="3"/></label></>}
     {(type === 'member' || type === 'reset') && <>
       <label>入群前可见的消息<select value={historyMode} onChange={e => setHistoryMode(e.target.value)}>
         <option value="all">全部历史消息</option><option value="none">仅入群后的消息</option><option value="selected">选择历史消息</option>
@@ -480,7 +548,7 @@ function Setup({ type, cwd, close, save, agents = [], member, defaultPermission,
         <option value="">CLI 默认</option>{Array.from(new Set([...(selected?.efforts || []), ...(model === member?.model && member.effort ? [member.effort] : [])])).map(e => <option key={e}>{e}</option>)}</select></label>}
       <p className="hint">{source}{selected?.contextCapacity ? ' · 标称上下文上限 '+selected.contextCapacity.toLocaleString()+' tokens' : ''}</p></>}
     {!group && caps.registerModelProvider && <button type="button" onClick={()=>setSettingsOpen(true)}>{agent.name} 运行器设置 · 添加第三方模型</button>}
-    {!editing && <div className="directory-field">
+    {!editing && provider!=='dsh-host' && <div className="directory-field">
       <input type="hidden" name="cwd" value={directory}/>
       <button className="directory-trigger" type="button" aria-haspopup="dialog" ref={directoryButton} disabled={busy}
         onClick={() => setPickingDirectory(true)}>
@@ -496,6 +564,7 @@ function Setup({ type, cwd, close, save, agents = [], member, defaultPermission,
     {settingsOpen && <ProviderSettings agent={agent} close={()=>setSettingsOpen(false)} refresh={()=>setRevision(n=>n+1)}/>}
     {pickingDirectory && <DirectoryPicker cwd={directory} close={closeDirectoryPicker} select={path => {
       setDirectory(path);
+      if (group) localStorage.setItem('lastRoomCwd', path);
       closeDirectoryPicker();
     }}/>}
   </>;
@@ -538,12 +607,13 @@ function RoomSettings({room, close, save, openReport}) {
     event.preventDefault();
     const values = Object.fromEntries(new FormData(event.currentTarget));
     setBusy(true);
-    try { await save({...values,dshPromptTimeoutMinutes:Number(values.dshPromptTimeoutMinutes),codexPromptTimeoutMinutes:Number(values.codexPromptTimeoutMinutes)}); close(); }
+    try { await save({...values,limit:Number(values.limit),dshPromptTimeoutMinutes:Number(values.dshPromptTimeoutMinutes),codexPromptTimeoutMinutes:Number(values.codexPromptTimeoutMinutes)}); close(); }
     catch (e) { setError(e.message); setBusy(false); }
   }
   return <Modal title="群聊设置" close={close}>
     <button type="button" className="report-trigger" onClick={openReport}><SquareTerminal size={16} aria-hidden="true"/>系统运行报告</button>
     <form onSubmit={submit}>
+      <label>每轮最多回复数<input name="limit" type="number" min="1" max="30" step="1" required defaultValue={room.limit ?? 6}/></label>
       <PermissionSelect label="成员默认权限" name="defaultPermission" value={room.defaultPermission}/>
       <p className="hint">添加新成员时预选此权限，可为每位新成员单独选择。</p>
       {['DSH','Codex'].map(name => {const key=name.toLowerCase()+'PromptTimeoutMinutes'; return <label key={key}>{name} 首段正文超时（分钟）<input type="number" name={key} min="1" max="60" step="1" required defaultValue={room[key] ?? 3} aria-describedby="first-text-help"/></label>;})}
@@ -599,7 +669,14 @@ function Manage({ room, member, close, save, remove, agents, reset }) {
       {item.cwd && <><dt>主要工作目录</dt><dd>{item.cwd}</dd></>}
       {member?.kind === 'ai' && <><dt>模型 / 思考程度</dt><dd>{modelLabel(member.provider, member.model)} / {member.effort || '默认'}</dd>
         <dt>成员权限</dt><dd>{caps?.permissions ? sandboxModes[member.permission ?? defaultSandbox] : unrestrictedPermissionLabel(member.permission)}</dd>
-        <dt>会话 ID</dt><dd>{member.sessionId || '尚未建立'}</dd>
+        <dt>会话 ID</dt><dd>{member.sessionId || member.hostBinding?.sessionId || '尚未建立'}</dd>
+        {member.hostBinding?.registeredAs && <><dt>DSH 接入端</dt><dd>
+          {['Desktop','Web'].map(label=><button key={label} type="button" disabled={busy || room.status==='running'} onClick={async()=>{
+            if(!window.confirm('将「'+member.id+'」切换到 '+label+' 的同一会话？将使用该端的模型和工具权限，原端解除绑定。未保存的资料修改会丢失。'))return;
+            setBusy(true);
+            try{await save({switchHost:label.toLowerCase()});close()}catch(e){setError(e.message);setBusy(false)}
+          }}>切换到 {label}</button>)}
+        </dd></>}
         <dt>会话续接</dt><dd>{caps?.resume ? '已接入' : '未接入，每次重新发送上下文'}</dd>
         {caps?.context && <><dt>会话上下文</dt><dd><button type="button" disabled={reading || !member.sessionId} onClick={readContext}>查询最近记录</button>
           {metrics ? ' '+metrics.used+' / '+metrics.capacity+' tokens' : metrics===null || !member.sessionId ? ' 暂无可验证记录' : ''}</dd></>}</>}
@@ -788,7 +865,9 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
   const roster = <>
     <div className="room-buttons"><button className="log-open" onClick={() => setPanel('manage')}>群聊资料</button>
       <button className="log-open" onClick={() => setPanel('settings')}>群聊设置</button>
-      <button className="log-open" onClick={() => setPanel('log')}>群聊日志</button></div>
+      <button className="log-open" onClick={() => setPanel('log')}>群聊日志</button>
+      <button className="log-open" title="打开本群所有成员的第二工作目录" onClick={() =>
+        api(roomPath(id) + '/open-directory', {}).catch(e => setError(e.message))}>第二目录</button></div>
     <div className="section-title"><h3>群成员 <small>{room.members.length}</small></h3>
     <button className="icon" disabled={running} onClick={() => setPanel('add')} aria-label="添加成员"><Plus size={17}/></button></div>
     {members.map((m, i) => <div className="member-row" key={m.id}><button className="member" onClick={() => mention(m)} title={'点名' + m.id}>
@@ -867,7 +946,7 @@ function Conversation({ id, onMenu, agents, onRename, onDelete }) {
       const result = await api(roomPath(id) + (profile ? '/members/' + encodeURIComponent(profile.id) : ''), options, 'DELETE');
       if (profile) updated(result); else onDelete(id);
     }}/>}
-    {panel === 'add' && <Setup type="member" messages={room.messages} agents={agents} cwd={room.cwd} defaultPermission={room.defaultPermission} close={() => setPanel('')} save={async values => updated(await api(roomPath(id) + '/members', values))}/>}
+    {panel === 'add' && <Setup type="member" roomId={room.id} messages={room.messages} agents={agents} cwd={room.cwd} defaultPermission={room.defaultPermission} close={() => setPanel('')} save={async values => updated(await api(roomPath(id) + '/members', values))}/>}
     {replacingMember && <Setup type="reset" agents={agents} member={replacingMember} messages={room.messages}
       cwd={replacingMember.cwd} defaultPermission={replacingMember.permission} close={() => setPanel('')} save={async values =>
         updated(await api(roomPath(id) + '/members/' + encodeURIComponent(replacingMember.id) + '/reset', values))}/>}

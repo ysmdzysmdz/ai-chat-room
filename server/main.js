@@ -1,5 +1,7 @@
+import {availableHostPairs} from './dsh-host-client.js';
 import http from 'node:http';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, lstatSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -59,9 +61,11 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, await browseDirectories((await body(req)).path));
     }
     if (path === '/api/rooms' && req.method === 'GET') {
-      return json(res, 200, { rooms: store.all().map(({id, name}) => ({id, name})), cwd: process.cwd(), defaults: [], agents: agentCatalog() });
+      return json(res, 200, { rooms: store.all().map(({id, name}) => ({id, name})), cwd: homedir(), defaults: [], agents: agentCatalog() });
     }
     if (path === '/api/rooms' && req.method === 'POST') return json(res, 201, store.create(await body(req)));
+    const hostPairs=path.match(/^\/api\/rooms\/by-name\/([^/]+)\/dsh-host-pairs$/);
+    if(hostPairs && req.method==='GET'){const id=decodeURIComponent(hostPairs[1]);store.get(id);return json(res,200,availableHostPairs(id));}
     const previewRoute = path.match(/^\/api\/rooms\/by-name\/([^/]+)\/preview$/);
     if (previewRoute && req.method === 'GET') {
       const id = decodeURIComponent(previewRoute[1]);
@@ -118,7 +122,7 @@ const server = http.createServer(async (req, res) => {
       const input = await body(req);
       return json(res, 200, store.setModel(decodeURIComponent(modelRoute[1]), decodeURIComponent(modelRoute[2]), input.model, input.effort));
     }
-    const route = path.match(/^\/api\/rooms\/by-name\/([^/]+)(?:\/(uploads|messages|members|retry|pause|interrupt|calls|guides|files|report|settings))?$/);
+    const route = path.match(/^\/api\/rooms\/by-name\/([^/]+)(?:\/(open-directory|uploads|messages|members|retry|pause|interrupt|calls|guides|files|report|settings))?$/);
     if (route) {
       const id = decodeURIComponent(route[1]);
       const action = route[2];
@@ -141,6 +145,17 @@ const server = http.createServer(async (req, res) => {
       }
       if (req.method === 'POST') {
         const input = await body(req, ['uploads','messages'].includes(action) ? 14*1024*1024 : 160000);
+        if (action === 'open-directory') {
+          const folder = join(store.cache, store.get(id).name);
+          if (!lstatSync(folder, {throwIfNoEntry:false})?.isDirectory()) throw Error('本群第二目录不存在或已被替换');
+          const opener = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+          await new Promise((done, fail) => {
+            const child = spawn(opener, [folder], {stdio:'ignore'});
+            child.once('error', () => fail(Error('无法启动文件管理器')));
+            child.once('spawn', () => { child.unref(); done(); });
+          });
+          return json(res,200,{ok:true});
+        }
         if (action === 'uploads') return json(res,201,store.saveAttachments(id,input.attachments));
         if (action === 'report') return json(res, 200, await runtimeReport(store, id, input.member, input.live === true));
         if (action === 'messages') return json(res, 202, store.post(id, input));

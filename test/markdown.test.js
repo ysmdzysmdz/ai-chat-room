@@ -37,6 +37,7 @@ test('Markdown renders as safe formatting in conversations and filtered logs', a
   const fileReads = [];
   page.on('request',req => { if (new URL(req.url()).pathname.endsWith('/files')) fileReads.push(req.url()); });
   const content = ['第一行','第二行','','- **重点**','- `内联`','','> 引用文字','','```js','const x = 1;','```','',
+    '📊 数据面','| 指标 | 数值 |','|---|---|','| 30 天下载 | 247,966 |','',
     '[文档](https://example.org/docs) [远程文件](file://example.org/doc.txt) [验收](<' + report + '>) [伪造](guide:../../secret) [相对](./api/rooms) <em>原始标签</em>',
     '![费城魔法花园](' + remotePhoto + ') [查看网页原图](' + remotePhoto + ') ![无效图](javascript:void)'].join('\n');
   await page.getByRole('textbox',{name:'群消息'}).fill(content);
@@ -45,6 +46,8 @@ test('Markdown renders as safe formatting in conversations and filtered logs', a
   await expect(editor.locator('.draft-link').filter({hasText:'验收'})).toBeVisible();
   await page.getByRole('button',{name:'发送',exact:true}).click();
   async function verify(scope) {
+    await expect(scope.locator('table th')).toHaveText(['指标','数值']);
+    await expect(scope.locator('table td')).toHaveText(['30 天下载','247,966']);
     await expect(scope.locator('li strong')).toHaveText('重点');
     await expect(scope.locator('li code')).toHaveText('内联');
     await expect(scope.locator('blockquote')).toContainText('引用文字');
@@ -108,6 +111,11 @@ test('Markdown renders as safe formatting in conversations and filtered logs', a
   const thumbnail = page.getByRole('img',{name:'合照',exact:true});
   await thumbnail.scrollIntoViewIfNeeded();
   await expect(thumbnail).toHaveJSProperty('naturalWidth',12);
+  await thumbnail.click();
+  const sidebar = page.getByRole('dialog',{name:'合照 #1%20.jpg'});
+  await expect(sidebar.getByRole('img')).toHaveJSProperty('naturalHeight',8);
+  await page.keyboard.press('Escape');
+  await expect(sidebar).toBeHidden();
   await page.getByRole('link',{name:'打开原图'}).click();
   const original = page.getByRole('dialog',{name:'合照 #1%20.jpg'}).getByRole('img');
   await expect(original).toHaveJSProperty('naturalHeight',8);
