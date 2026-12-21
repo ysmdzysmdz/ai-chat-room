@@ -1,5 +1,7 @@
 # 将 DSH Web 原会话添加为群成员
 
+[返回项目介绍](../README.md) · [其他接入方式](usage.md)
+
 在同一台电脑、同一系统用户下运行 DSH Web 和 ai-chat-room。需要 Node.js 24+、DSH CLI 和 pnpm。已在 DSH Web 0.2.2-rc.5 上测试，Desktop 尚未验证。
 
 ## 安装一次
@@ -30,8 +32,10 @@ dsh plugin --profile web add ./dsh-ai-chat-room-0.1.1.tgz
 
 1. 在原会话确认会话 ID 和创建时的工作目录。在群聊项目目录运行：
 
-    $pair = Join-Path $env:LOCALAPPDATA 'ai-chat-room-private\pair.json'
-    node server/dsh-host-pair.js "$pair" "<已有群名>" "<计划添加的成员名>" "<DSH 会话 ID>" "<原工作目录绝对路径>"
+   ```powershell
+   $pair = Join-Path $env:LOCALAPPDATA 'ai-chat-room-private\pair.json'
+   node server/dsh-host-pair.js "$pair" "<已有群名>" "<计划添加的成员名>" "<DSH 会话 ID>" "<原工作目录绝对路径>"
+   ```
 
    配对文件含本机令牌，务必存在只有本人可读的目录中，避开仓库、共享目录、云同步和模型工作目录。Windows 继承父目录 ACL。不要把令牌粘贴到聊天、配置示例或日志。工具拒绝覆盖现有文件。
 2. 将命令输出的 YAML 合并到**原 Host 的** Web profile（通常是 DSH_HOME/profiles/web/cordis.patch.yml），不要覆盖已有配置。在启动原 DSH Web 和群聊服务的两个终端中都设置 $env:AI_ROOM_DSH_HOST_PAIR=$pair（或配对文件的绝对路径），下次启动时生效。插件仅监听 127.0.0.1，默认 4329；若冲突，配对命令最后可指定另一端口。不要同时启动第二个 Host 接管原会话。
