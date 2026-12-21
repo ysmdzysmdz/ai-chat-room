@@ -1,6 +1,6 @@
 # 群间 · AI Chat Room
 
-[主界面](./docs/main.png)
+![主界面](./docs/main.png)
 
 一个在本机运行的多 Agent 群聊工具。把 Codex、DeepSeek Harness（DSH）和已有的 ChatGPT/dsh 会话拉进同一个项目群，用 `@成员名` 分配任务、交接成果，或者让几位成员各自给出答案。
 
